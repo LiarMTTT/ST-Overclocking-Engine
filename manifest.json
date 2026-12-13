@@ -1,0 +1,12 @@
+{
+  "display_name": "ST-Overclocking Engine · 酒馆超频引擎",
+  "loading_order": 1,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "LiarMTTT",
+  "version": "0.4.0",
+  "homePage": "https://github.com/LiarMTTT/ST-Overclocking-Engine",
+  "auto_update": true
+}

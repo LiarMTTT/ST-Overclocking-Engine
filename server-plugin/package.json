@@ -1,0 +1,9 @@
+{
+  "name": "st-overclocking-engine-server-plugin",
+  "version": "0.4.0",
+  "description": "Companion SillyTavern Server Plugin for ST-Overclocking Engine (酒馆超频引擎) Telemetry & LAN/Wi-Fi Remote Diagnostics",
+  "type": "module",
+  "main": "index.mjs",
+  "private": true,
+  "author": "LiarMTTT"
+}

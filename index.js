@@ -1,0 +1,811 @@
+/**
+ * @file index.js
+ * ST-Overclocking Engine · 酒馆超频引擎 v0.4.0 — Zero-Core-Patch SillyTavern Rendering Host,
+ * PC/Mobile/SillyDroid Hardware Chip Auto-Tiering & Theme-Compatible Virtual Stage Extension.
+ * Compatible with SillyTavern v1.14.0, v1.18.0, and v1.19.1 + SillyDroid (WebView & GeckoView) + TavernHelper (v4.13.0).
+ */
+
+import { StageEventBus, StreamTagExtractor, parseTagAttributes } from './src/core/event-bus.js';
+import {
+  createBridge,
+  buildScriptJsCandidates,
+  buildPowerUserCandidates,
+  DEFAULT_EVENT_TYPES,
+} from './src/core/st-bridge.js';
+import {
+  PERFORMANCE_TIERS,
+  CHIP_CATALOG,
+  clampPerfConfig,
+  getTierPresetConfig,
+  cleanGpuRendererString,
+  detectSillyDroidHost,
+  classifyHardware,
+  detectDeviceHardware,
+  resolveChipSelection,
+} from './src/core/hardware-profiler.js';
+import {
+  patchStreamingPrototype,
+  createStreamInterceptor,
+  createFastStreamDomView,
+  syncChatMessageMemory,
+} from './src/hijack/stream-interceptor.js';
+import {
+  createTailWindow,
+  clampTailSize,
+  getDirectMesChildren,
+  DEFAULT_TAIL_SIZE,
+} from './src/hijack/tail-window.js';
+import {
+  createVirtualHistory,
+  FenwickHeightIndex,
+  stripHeavySandboxContent,
+  sanitizeFormattedVirtualHtml,
+  DEFAULT_OVERSCAN,
+} from './src/stage/virtual-history.js';
+import { createCanvasStage } from './src/stage/canvas-stage.js';
+import { createHudLayer, LAYOUT_MODES } from './src/stage/hud-layer.js';
+import { createNativeDrawer } from './src/stage/native-drawer.js';
+import { createSettingsPanel } from './src/stage/settings-panel.js';
+import {
+  StageTelemetryAgent,
+  createTelemetryAgent,
+  renderDiagnosticsModal,
+  sanitizePayload,
+} from './src/telemetry/telemetry-agent.js';
+
+export const EXTENSION_NAME = 'st-overclocking-engine';
+export const LEGACY_EXTENSION_NAME = 'st-stage-host';
+export const EXTENSION_VERSION = '0.4.0';
+
+const VALID_LAYOUTS = new Set(LAYOUT_MODES.map((m) => m.id));
+
+/**
+ * Creates a complete, self-contained ST-StageHost runtime instance.
+ * Supports dependency injection via `options.injectedDeps` or `options.bridge`
+ * for deterministic Node/JSDOM unit & integration testing.
+ *
+ * @param {object} [options]
+ */
+export function createStageHost(options = {}) {
+  const stageBus = new StageEventBus();
+  const bridge = options.bridge || createBridge(options.injectedDeps || null);
+
+  let stageEnabled = false;
+  let initialized = false;
+  let layoutMode = VALID_LAYOUTS.has(options.initialLayout) ? options.initialLayout : 'standard';
+
+  let hardwareProfile = options.hardwareProfile
+    || detectDeviceHardware(bridge.getWindow(), bridge.getDocument());
+  let themeCompat = options.initialThemeCompat !== undefined
+    ? Boolean(options.initialThemeCompat)
+    : Boolean(hardwareProfile?.sillyDroid?.activeTheme);
+  let keepNativeTopBar = Boolean(options.initialKeepNativeTopBar);
+  let chipSelectionId = options.initialChipModel || 'auto';
+
+  const hasExplicitInitialTail = options.initialTailSize !== undefined;
+  const resolvedInitialChip = resolveChipSelection(chipSelectionId, hardwareProfile);
+  let perfTier = options.initialPerfTier
+    || (hasExplicitInitialTail ? 'high' : resolvedInitialChip.recommendedTier);
+
+  let perfConfig = clampPerfConfig({
+    ...getTierPresetConfig(perfTier),
+    ...(options.initialPerfConfig || {}),
+    ...(hasExplicitInitialTail ? { tailSize: clampTailSize(options.initialTailSize) } : {}),
+    ...(options.initialAmbient !== undefined ? { ambientAnimated: Boolean(options.initialAmbient) } : {}),
+  });
+
+  const eventCleanups = [];
+
+  function readPersistedSettings() {
+    const extSettings = bridge.getExtensionSettings();
+    if (!extSettings || typeof extSettings !== 'object') return null;
+    if (!extSettings[EXTENSION_NAME] || typeof extSettings[EXTENSION_NAME] !== 'object') {
+      const legacyStore = (extSettings[LEGACY_EXTENSION_NAME] && typeof extSettings[LEGACY_EXTENSION_NAME] === 'object')
+        ? extSettings[LEGACY_EXTENSION_NAME]
+        : null;
+      extSettings[EXTENSION_NAME] = legacyStore
+        ? { ...legacyStore }
+        : {
+          enabled: options.autoEnable !== false,
+          layoutMode,
+          themeCompat,
+          keepNativeTopBar,
+          chipSelectionId,
+          perfTier,
+          perfConfig: { ...perfConfig },
+          tailSize: perfConfig.tailSize,
+          ambientAnimated: perfConfig.ambientAnimated,
+        };
+    }
+    // Keep legacy key mirrored for backward compatibility with older scripts & benchmarks
+    extSettings[LEGACY_EXTENSION_NAME] = extSettings[EXTENSION_NAME];
+    return extSettings[EXTENSION_NAME];
+  }
+
+  function persistAllSettings() {
+    const store = readPersistedSettings();
+    if (!store) return;
+    store.layoutMode = layoutMode;
+    store.themeCompat = themeCompat;
+    store.keepNativeTopBar = keepNativeTopBar;
+    store.chipSelectionId = chipSelectionId;
+    store.perfTier = perfTier;
+    store.perfConfig = { ...perfConfig };
+    store.tailSize = perfConfig.tailSize;
+    store.ambientAnimated = perfConfig.ambientAnimated;
+  }
+
+  function persistSetting(key, value) {
+    const store = readPersistedSettings();
+    if (store) {
+      store[key] = value;
+    }
+  }
+
+  const canvasStage = createCanvasStage({
+    bridge,
+    stageBus,
+    initialAmbient: perfConfig.ambientAnimated,
+    initialFpsCap: perfConfig.fpsCap,
+    initialDprCap: perfConfig.dprCap,
+    initialCanvasEnabled: perfConfig.canvasEnabled,
+  });
+
+  const nativeDrawer = createNativeDrawer({
+    bridge,
+    stageBus,
+  });
+
+  let virtualHistory = null;
+
+  const tailWindow = createTailWindow({
+    bridge,
+    stageBus,
+    initialTailSize: perfConfig.tailSize,
+    onBoundaryChange: ({ cutoffIndex }) => {
+      virtualHistory?.setCutoffIndex(cutoffIndex);
+    },
+  });
+
+  virtualHistory = createVirtualHistory({
+    bridge,
+    tailWindow,
+    stageBus,
+    overscan: perfConfig.overscan ?? DEFAULT_OVERSCAN,
+  });
+
+  const streamInterceptor = createStreamInterceptor({
+    bridge,
+    stageBus,
+    isEnabled: () => stageEnabled,
+    requestFrame: options.requestFrame,
+    cancelFrame: options.cancelFrame,
+    initialStreamHz: perfConfig.streamHz,
+  });
+
+  let telemetryAgent = null;
+
+  function ensureTelemetryAgent() {
+    if (telemetryAgent) return telemetryAgent;
+    const win = bridge.getWindow();
+    const doc = bridge.getDocument();
+    const protocol = String(win?.location?.protocol || '');
+    const isHttpOrigin = protocol === 'http:' || protocol === 'https:';
+    const fetchCandidate = options.fetchFn !== undefined
+      ? options.fetchFn
+      : (isHttpOrigin && typeof win?.fetch === 'function' ? win.fetch.bind(win) : null);
+
+    telemetryAgent = createTelemetryAgent({
+      windowObj: win,
+      documentObj: doc,
+      fetchFn: fetchCandidate,
+      requestAnimationFrameFn: (isHttpOrigin && options.enableTelemetryFrameWatchdog !== false && typeof win?.requestAnimationFrame === 'function')
+        ? win.requestAnimationFrame.bind(win)
+        : null,
+      cancelAnimationFrameFn: (isHttpOrigin && typeof win?.cancelAnimationFrame === 'function')
+        ? win.cancelAnimationFrame.bind(win)
+        : null,
+      autoStart: options.enableTelemetry !== false,
+      stContext: {
+        eventSource: bridge.getEventSource(),
+        event_types: bridge.getEventTypes(),
+        getRequestHeaders: () => bridge.getRequestHeaders?.() || {},
+      },
+      onToggleStageMode: (nextState) => toggleStageMode(nextState),
+      onGcIframes: () => tailWindow.pruneChatTail(),
+    });
+    return telemetryAgent;
+  }
+
+  stageBus.on('stream:delta', () => {
+    if (telemetryAgent) {
+      telemetryAgent.perfMetrics.skippedStreamReflows = streamInterceptor.getTelemetry().skippedReflows;
+    }
+  });
+
+  function applyBodyAttributes() {
+    const doc = bridge.getDocument();
+    if (!doc?.body) return;
+    const sd = hardwareProfile?.sillyDroid;
+    const isSillyDroid = Boolean(sd?.detected);
+    doc.body.classList.toggle('st-stage-mode', stageEnabled);
+    doc.body.classList.toggle('st-theme-compat', stageEnabled && themeCompat);
+    doc.body.classList.toggle('st-keep-topbar', stageEnabled && keepNativeTopBar);
+    doc.body.classList.toggle('st-allow-backdrop-blur', stageEnabled && perfConfig.backdropPolicy === 'keep');
+    doc.body.classList.toggle('st-reduce-motion', stageEnabled && Boolean(perfConfig.reduceMotion));
+    doc.body.classList.toggle('st-sillydroid-host', stageEnabled && isSillyDroid);
+    doc.body.classList.toggle('st-sillydroid-bubble', stageEnabled && Boolean(sd?.floatingLogBubbleEnabled));
+
+    if (stageEnabled) {
+      doc.body.setAttribute('data-stage-layout', layoutMode);
+      doc.body.setAttribute('data-stage-tier', perfTier);
+    } else {
+      doc.body.removeAttribute('data-stage-layout');
+      doc.body.removeAttribute('data-stage-tier');
+      doc.body.classList.remove('st-gal-backlog-open');
+    }
+  }
+
+  function applyPerfConfigToSubsystems() {
+    canvasStage.setFpsCap(perfConfig.fpsCap);
+    canvasStage.setDprCap(perfConfig.dprCap);
+    canvasStage.setCanvasEnabled(perfConfig.canvasEnabled);
+    canvasStage.setAmbientAnimation(perfConfig.ambientAnimated);
+    streamInterceptor.setStreamHz(perfConfig.streamHz);
+    virtualHistory.setOverscan(perfConfig.overscan);
+    tailWindow.setTailSize(perfConfig.tailSize);
+    if (keepNativeTopBar && nativeDrawer.isOpen()) {
+      nativeDrawer.close();
+    }
+    applyBodyAttributes();
+  }
+
+  function getPerformanceState() {
+    const chipResolved = resolveChipSelection(chipSelectionId, hardwareProfile);
+    return {
+      perfTier,
+      tierLabel: (PERFORMANCE_TIERS[perfTier] || PERFORMANCE_TIERS.custom).label,
+      tierBadge: (PERFORMANCE_TIERS[perfTier] || PERFORMANCE_TIERS.custom).shortBadge,
+      perfConfig: { ...perfConfig },
+      themeCompat,
+      keepNativeTopBar,
+      chipSelectionId: chipResolved.chipSelectionId,
+      effectiveChipLabel: chipResolved.effectiveChipLabel,
+      chipReason: chipResolved.reason,
+      hardware: { ...hardwareProfile },
+    };
+  }
+
+  function applyPerformanceTier(nextTierId) {
+    if (!PERFORMANCE_TIERS[nextTierId] || nextTierId === 'custom') {
+      perfTier = 'custom';
+    } else {
+      perfTier = nextTierId;
+      perfConfig = getTierPresetConfig(nextTierId);
+    }
+    applyPerfConfigToSubsystems();
+    persistAllSettings();
+    hudLayer.syncUi();
+    stageBus.emit('perf:updated', getPerformanceState());
+    return getPerformanceState();
+  }
+
+  function setChipModel(nextChipCatalogId) {
+    chipSelectionId = nextChipCatalogId || 'auto';
+    const resolved = resolveChipSelection(chipSelectionId, hardwareProfile);
+    chipSelectionId = resolved.chipSelectionId;
+    return applyPerformanceTier(resolved.recommendedTier);
+  }
+
+  function resetAutoHardwareTier() {
+    hardwareProfile = detectDeviceHardware(bridge.getWindow(), bridge.getDocument());
+    chipSelectionId = 'auto';
+    const resolved = resolveChipSelection('auto', hardwareProfile);
+    return applyPerformanceTier(resolved.recommendedTier);
+  }
+
+  function updatePerformanceConfig(partial = {}) {
+    perfConfig = clampPerfConfig({
+      ...perfConfig,
+      ...partial,
+    });
+    perfTier = 'custom';
+    applyPerfConfigToSubsystems();
+    persistAllSettings();
+    hudLayer.syncUi();
+    stageBus.emit('perf:updated', getPerformanceState());
+    return getPerformanceState();
+  }
+
+  function setThemeCompat(nextThemeCompat, extraOpts = {}) {
+    if (typeof nextThemeCompat === 'boolean') {
+      themeCompat = nextThemeCompat;
+    } else if (nextThemeCompat && typeof nextThemeCompat === 'object') {
+      extraOpts = nextThemeCompat;
+      if (typeof extraOpts.themeCompat === 'boolean') themeCompat = extraOpts.themeCompat;
+    }
+    if (typeof extraOpts.keepNativeTopBar === 'boolean') {
+      keepNativeTopBar = extraOpts.keepNativeTopBar;
+    }
+    if (keepNativeTopBar && nativeDrawer.isOpen()) {
+      nativeDrawer.close();
+    }
+    applyBodyAttributes();
+    persistAllSettings();
+    hudLayer.syncUi();
+    stageBus.emit('perf:updated', getPerformanceState());
+    return { themeCompat, keepNativeTopBar };
+  }
+
+  function getTelemetry() {
+    const streamStats = streamInterceptor.getTelemetry();
+    const vhStats = virtualHistory.getStats();
+    return {
+      stageEnabled,
+      layoutMode,
+      perfTier,
+      themeCompat,
+      keepNativeTopBar,
+      fpsCap: canvasStage.getFpsCap(),
+      streamHz: streamInterceptor.getStreamHz(),
+      dprCap: canvasStage.getDprCap(),
+      tailSize: tailWindow.getTailSize(),
+      overscan: virtualHistory.getOverscan(),
+      domMesCount: tailWindow.getActiveDomMesCount(),
+      virtualPoolSize: vhStats.renderedPoolSize,
+      virtualTotalCount: vhStats.cutoffIndex,
+      totalVirtualHeight: vhStats.totalVirtualHeight,
+      pinnedFloors: [...tailWindow.getPinnedMesIds()],
+      skippedReflows: streamStats.skippedReflows,
+      coalescedChunks: streamStats.coalescedChunks,
+      totalChunks: streamStats.totalChunks,
+      finalRenders: streamStats.finalRenders,
+      streamPatched: streamInterceptor.isPatched(),
+      fps: canvasStage.getFps(),
+      ambient: canvasStage.isAmbientAnimated(),
+      canvasEnabled: canvasStage.isCanvasEnabled(),
+      drawerOpen: nativeDrawer.isOpen(),
+    };
+  }
+
+  const settingsPanel = createSettingsPanel({
+    bridge,
+    stageBus,
+    getState: getPerformanceState,
+    onSelectChipModel: (chipId) => setChipModel(chipId),
+    onRedetectHardware: () => resetAutoHardwareTier(),
+    onSelectTier: (tid) => applyPerformanceTier(tid),
+    onUpdatePerfConfig: (partial) => updatePerformanceConfig(partial),
+    onUpdateThemeCompat: (opts) => setThemeCompat(opts),
+  });
+
+  const hudLayer = createHudLayer({
+    bridge,
+    stageBus,
+    isStageEnabled: () => stageEnabled,
+    onToggleStageMode: () => toggleStageMode(),
+    getLayoutMode: () => layoutMode,
+    onSelectLayoutMode: (nextMode) => setLayoutMode(nextMode),
+    onToggleDrawer: () => nativeDrawer.toggle(),
+    getTailSize: () => tailWindow.getTailSize(),
+    onChangeTailSize: (nextK) => {
+      const k = tailWindow.setTailSize(nextK);
+      perfConfig = clampPerfConfig({ ...perfConfig, tailSize: k });
+      persistAllSettings();
+      settingsPanel.syncAll();
+    },
+    isAmbientAnimated: () => canvasStage.isAmbientAnimated(),
+    onToggleAmbient: (active) => {
+      if (active && !canvasStage.isCanvasEnabled()) {
+        canvasStage.setCanvasEnabled(true);
+        perfConfig.canvasEnabled = true;
+      }
+      const state = canvasStage.setAmbientAnimation(active);
+      perfConfig = clampPerfConfig({ ...perfConfig, ambientAnimated: state });
+      persistAllSettings();
+      settingsPanel.syncAll();
+    },
+    isThemeCompat: () => themeCompat,
+    onToggleThemeCompat: () => setThemeCompat(!themeCompat),
+    getPerfBadgeLabel: () => (PERFORMANCE_TIERS[perfTier] || PERFORMANCE_TIERS.custom).shortBadge,
+    onOpenPerfSettings: () => settingsPanel.toggleModal(),
+    isKeepNativeTopBar: () => keepNativeTopBar,
+    onOpenDiagnostics: () => renderDiagnosticsModal(ensureTelemetryAgent()),
+    getTelemetrySnapshot: getTelemetry,
+  });
+
+  function setLayoutMode(nextMode) {
+    if (!VALID_LAYOUTS.has(nextMode)) return layoutMode;
+    layoutMode = nextMode;
+    persistSetting('layoutMode', layoutMode);
+    applyBodyAttributes();
+    hudLayer.syncUi();
+    if (stageEnabled) {
+      virtualHistory.renderNow();
+    }
+    stageBus.emit('stage:layout', { layoutMode });
+    return layoutMode;
+  }
+
+  function anchorScrollToBottom() {
+    const sheld = bridge.getSheldElement();
+    if (!sheld) return;
+    const targetBottom = Math.max(
+      sheld.scrollHeight || 0,
+      virtualHistory.getStats().totalVirtualHeight || 0,
+    );
+    if (targetBottom > 0) {
+      sheld.scrollTop = targetBottom;
+      virtualHistory.renderNow();
+    }
+  }
+
+  function enableStageMode() {
+    stageEnabled = true;
+    persistSetting('enabled', true);
+    applyBodyAttributes();
+
+    canvasStage.enable();
+    nativeDrawer.enable();
+    streamInterceptor.install();
+
+    const boundary = tailWindow.enable();
+    virtualHistory.enable(boundary.cutoffIndex);
+    anchorScrollToBottom();
+    hudLayer.mount();
+    hudLayer.syncUi();
+
+    stageBus.emit('stage:enabled', { enabled: true, boundary });
+    return true;
+  }
+
+  function disableStageMode({ reprintNativeChat = false } = {}) {
+    stageEnabled = false;
+    persistSetting('enabled', false);
+
+    nativeDrawer.disable();
+    virtualHistory.disable();
+    tailWindow.disable({ reprintNativeChat });
+    canvasStage.disable();
+
+    applyBodyAttributes();
+    hudLayer.syncUi();
+
+    stageBus.emit('stage:enabled', { enabled: false });
+    return false;
+  }
+
+  function toggleStageMode(forceState) {
+    const target = typeof forceState === 'boolean' ? forceState : !stageEnabled;
+    return target ? enableStageMode() : disableStageMode();
+  }
+
+  function bindGlobalStLifecycle() {
+    const evSource = bridge.getEventSource();
+    const evTypes = bridge.getEventTypes();
+    if (!evSource || typeof evSource.on !== 'function') return;
+
+    const subscribe = (eventName, fn) => {
+      if (!eventName) return;
+      evSource.on(eventName, fn);
+      eventCleanups.push(() => {
+        if (typeof evSource.removeListener === 'function') {
+          evSource.removeListener(eventName, fn);
+        } else if (typeof evSource.off === 'function') {
+          evSource.off(eventName, fn);
+        }
+      });
+    };
+
+    subscribe(evTypes.CHAT_CHANGED, () => {
+      virtualHistory.resetAll();
+      if (stageEnabled) {
+        const res = tailWindow.pruneChatTail();
+        virtualHistory.setCutoffIndex(res.cutoffIndex);
+        anchorScrollToBottom();
+      }
+      hudLayer.syncUi();
+    });
+
+    subscribe(evTypes.MESSAGE_EDITED, (mesId) => {
+      if (mesId !== undefined) virtualHistory.invalidateFloor(mesId);
+    });
+
+    subscribe(evTypes.MESSAGE_SWIPED, (mesId) => {
+      if (mesId !== undefined) virtualHistory.invalidateFloor(mesId);
+    });
+
+    subscribe(evTypes.APP_READY, () => {
+      settingsPanel.mountInlineExtensionSettings();
+      if (stageEnabled) {
+        const res = tailWindow.pruneChatTail();
+        virtualHistory.setCutoffIndex(res.cutoffIndex);
+        anchorScrollToBottom();
+        hudLayer.syncUi();
+      }
+    });
+  }
+
+  async function init() {
+    if (initialized) return host;
+    await bridge.init();
+
+    // Re-probe SillyDroid DOM theme attribute in case `sillydroid-android-host` mounted `data-sillydroid-theme` right before init
+    if (!options.hardwareProfile) {
+      const latestSd = detectSillyDroidHost(bridge.getWindow(), bridge.getDocument());
+      if (latestSd.detected && (!hardwareProfile?.sillyDroid?.detected || latestSd.activeTheme !== hardwareProfile?.sillyDroid?.activeTheme)) {
+        hardwareProfile = detectDeviceHardware(bridge.getWindow(), bridge.getDocument());
+      }
+    }
+
+    const extSettings = bridge.getExtensionSettings();
+    const existingSaved = (extSettings && typeof extSettings === 'object')
+      ? ((extSettings[EXTENSION_NAME] && typeof extSettings[EXTENSION_NAME] === 'object' ? extSettings[EXTENSION_NAME] : null)
+        || (extSettings[LEGACY_EXTENSION_NAME] && typeof extSettings[LEGACY_EXTENSION_NAME] === 'object' ? extSettings[LEGACY_EXTENSION_NAME] : null))
+      : null;
+
+    if (existingSaved) {
+      if (VALID_LAYOUTS.has(existingSaved.layoutMode)) {
+        layoutMode = existingSaved.layoutMode;
+      }
+      if (typeof existingSaved.themeCompat === 'boolean') {
+        themeCompat = existingSaved.themeCompat;
+      } else if (options.initialThemeCompat === undefined && hardwareProfile?.sillyDroid?.activeTheme) {
+        themeCompat = true;
+      }
+      if (typeof existingSaved.keepNativeTopBar === 'boolean') {
+        keepNativeTopBar = existingSaved.keepNativeTopBar;
+      }
+      if (typeof existingSaved.chipSelectionId === 'string') {
+        chipSelectionId = existingSaved.chipSelectionId;
+      }
+      if (existingSaved.perfTier && PERFORMANCE_TIERS[existingSaved.perfTier]) {
+        perfTier = existingSaved.perfTier;
+      }
+      if (existingSaved.perfConfig && typeof existingSaved.perfConfig === 'object') {
+        perfConfig = clampPerfConfig(existingSaved.perfConfig);
+      } else {
+        perfConfig = clampPerfConfig({
+          ...getTierPresetConfig(perfTier),
+          ...(existingSaved.tailSize !== undefined ? { tailSize: existingSaved.tailSize } : {}),
+          ...(typeof existingSaved.ambientAnimated === 'boolean' ? { ambientAnimated: existingSaved.ambientAnimated } : {}),
+        });
+      }
+    } else if (options.initialThemeCompat === undefined && hardwareProfile?.sillyDroid?.activeTheme) {
+      themeCompat = true;
+    }
+
+    const saved = readPersistedSettings();
+    applyPerfConfigToSubsystems();
+    persistAllSettings();
+
+    ensureTelemetryAgent();
+    hudLayer.mount();
+    settingsPanel.mount();
+    streamInterceptor.install();
+    bindGlobalStLifecycle();
+
+    const shouldEnable = options.autoEnable !== undefined
+      ? Boolean(options.autoEnable)
+      : (saved ? saved.enabled !== false : true);
+
+    if (shouldEnable) {
+      enableStageMode();
+    } else {
+      hudLayer.syncUi();
+    }
+
+    const win = bridge.getWindow();
+    if (win && typeof win === 'object') {
+      win.STOverclockingEngine = host;
+      win.STStageHost = host;
+    }
+
+    initialized = true;
+    return host;
+  }
+
+  function destroy() {
+    while (eventCleanups.length > 0) {
+      const fn = eventCleanups.pop();
+      try {
+        fn();
+      } catch {
+        // Ignore
+      }
+    }
+    streamInterceptor.destroy();
+    virtualHistory.destroy();
+    tailWindow.uninstall();
+    nativeDrawer.destroy();
+    canvasStage.destroy();
+    hudLayer.destroy();
+    settingsPanel.destroy();
+    if (telemetryAgent) {
+      telemetryAgent.destroy();
+      telemetryAgent = null;
+    }
+
+    stageEnabled = false;
+    initialized = false;
+    applyBodyAttributes();
+    stageBus.clear();
+
+    const win = bridge.getWindow();
+    if (win?.STOverclockingEngine === host) {
+      delete win.STOverclockingEngine;
+    }
+    if (win?.STStageHost === host) {
+      delete win.STStageHost;
+    }
+  }
+
+  const host = {
+    version: EXTENSION_VERSION,
+    bus: stageBus,
+    bridge,
+    streamInterceptor,
+    tailWindow,
+    virtualHistory,
+    canvasStage,
+    hudLayer,
+    nativeDrawer,
+    settingsPanel,
+
+    init,
+    destroy,
+    uninstall: destroy,
+
+    // Mode, Theme Compatibility & Layout API
+    enableStageMode,
+    disableStageMode,
+    toggleStageMode,
+    isStageModeEnabled: () => stageEnabled,
+    setLayoutMode,
+    getLayoutMode: () => layoutMode,
+    setThemeCompat,
+    isThemeCompatEnabled: () => themeCompat,
+    isKeepNativeTopBarEnabled: () => keepNativeTopBar,
+
+    // Hardware Chip Auto-Profiler, SillyDroid Host Status & Performance Budget Tier API
+    detectHardware: () => {
+      hardwareProfile = detectDeviceHardware(bridge.getWindow(), bridge.getDocument());
+      return { ...hardwareProfile };
+    },
+    getHardwareProfile: () => ({ ...hardwareProfile }),
+    getSillyDroidStatus: () => ({
+      ...(hardwareProfile?.sillyDroid || detectSillyDroidHost(bridge.getWindow(), bridge.getDocument())),
+    }),
+    applyPerformanceTier,
+    setChipModel,
+    resetAutoHardwareTier,
+    updatePerformanceConfig,
+    getPerformanceState,
+    openSettings: () => settingsPanel.openModal(),
+    closeSettings: () => settingsPanel.closeModal(),
+
+    // Public Canvas Stage API (`window.STStageHost`)
+    setLayer: (name, cfg) => canvasStage.setLayer(name, cfg),
+    getLayer: (name) => canvasStage.getLayer(name),
+    clearLayer: (name) => canvasStage.clearLayer(name),
+    onStreamTag: (tag, fn) => canvasStage.onStreamTag(tag, fn),
+    getCanvas: () => canvasStage.getCanvas(),
+    setAmbientAnimation: (active) => {
+      const st = canvasStage.setAmbientAnimation(active);
+      perfConfig = clampPerfConfig({ ...perfConfig, ambientAnimated: st });
+      persistAllSettings();
+      settingsPanel.syncAll();
+      return st;
+    },
+    setMood: (mood) => canvasStage.setMood(mood),
+
+    // Active Tail & Virtual History API
+    setTailSize: (k) => {
+      const nextK = tailWindow.setTailSize(k);
+      perfConfig = clampPerfConfig({ ...perfConfig, tailSize: nextK });
+      persistAllSettings();
+      settingsPanel.syncAll();
+      return nextK;
+    },
+    getTailSize: () => tailWindow.getTailSize(),
+    setOverscan: (n) => {
+      const nextO = virtualHistory.setOverscan(n);
+      perfConfig = clampPerfConfig({ ...perfConfig, overscan: nextO });
+      persistAllSettings();
+      settingsPanel.syncAll();
+      return nextO;
+    },
+    getOverscan: () => virtualHistory.getOverscan(),
+    pruneChatTail: (opts) => tailWindow.pruneChatTail(opts),
+    hydrateFloor: (mesId, opts) => tailWindow.hydrateFloor(mesId, opts),
+    dehydrateFloor: (mesId) => tailWindow.dehydrateFloor(mesId),
+    scrollToFloor: (mesId) => virtualHistory.scrollToFloor(mesId),
+
+    // Native Settings Slide-Over Drawer API
+    openDrawer: () => nativeDrawer.open(),
+    closeDrawer: () => nativeDrawer.close(),
+    toggleDrawer: () => nativeDrawer.toggle(),
+
+    // Telemetry & LAN Wi-Fi Diagnostics
+    getTelemetry,
+    getTelemetryAgent: () => ensureTelemetryAgent(),
+    openDiagnostics: () => renderDiagnosticsModal(ensureTelemetryAgent()),
+    exportDiagnosticBundle: () => ensureTelemetryAgent().exportDiagnosticBundle(),
+  };
+
+  return host;
+}
+
+let singletonHost = null;
+
+/**
+ * Idempotent singleton initializer used by SillyTavern's extension loader.
+ * @param {object} [options]
+ */
+export async function initStageHost(options = {}) {
+  if (!singletonHost) {
+    singletonHost = createStageHost(options);
+  }
+  return singletonHost.init();
+}
+
+// Auto-boot ONLY inside a real browser SillyTavern DOM environment (never during Node imports)
+if (
+  typeof window !== 'undefined'
+  && typeof document !== 'undefined'
+  && !window.__ST_OVERCLOCKING_ENGINE_DISABLE_AUTOBOOT__
+  && !window.__ST_STAGE_HOST_DISABLE_AUTOBOOT__
+) {
+  const bootWhenDomReady = () => {
+    if (document.getElementById('chat') || document.getElementById('sheld')) {
+      initStageHost().catch((err) => {
+        console.error('[ST-Overclocking Engine] Initialization failed:', err);
+      });
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootWhenDomReady, { once: true });
+  } else {
+    bootWhenDomReady();
+  }
+}
+
+export {
+  StageEventBus,
+  StreamTagExtractor,
+  parseTagAttributes,
+  createBridge,
+  buildScriptJsCandidates,
+  buildPowerUserCandidates,
+  DEFAULT_EVENT_TYPES,
+  PERFORMANCE_TIERS,
+  CHIP_CATALOG,
+  clampPerfConfig,
+  getTierPresetConfig,
+  cleanGpuRendererString,
+  detectSillyDroidHost,
+  classifyHardware,
+  detectDeviceHardware,
+  resolveChipSelection,
+  patchStreamingPrototype,
+  createStreamInterceptor,
+  createFastStreamDomView,
+  syncChatMessageMemory,
+  createTailWindow,
+  clampTailSize,
+  getDirectMesChildren,
+  createVirtualHistory,
+  FenwickHeightIndex,
+  stripHeavySandboxContent,
+  sanitizeFormattedVirtualHtml,
+  createCanvasStage,
+  createHudLayer,
+  LAYOUT_MODES,
+  createNativeDrawer,
+  createSettingsPanel,
+  StageTelemetryAgent,
+  createTelemetryAgent,
+  renderDiagnosticsModal,
+  sanitizePayload,
+};
