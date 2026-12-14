@@ -6,6 +6,7 @@
  */
 
 import http from 'node:http';
+import dgram from 'node:dgram';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { URL } from 'node:url';
@@ -13,14 +14,16 @@ import { renderLanConsoleHtml } from './lan-console-ui.mjs';
 
 export const info = {
   id: 'st-stage-host',
-  name: 'ST-Overclocking Engine (酒馆超频引擎) Telemetry & LAN Diagnostics',
-  description: 'Dual-channel remote log capture, privacy-first sanitizer, and Wi-Fi LAN diagnostic console for ST-Overclocking Engine.',
+  name: 'ST-Overclocking Engine (酒馆超频引擎) Telemetry & LAN PIN Diagnostics',
+  description: 'Same-Wi-Fi 6-digit PIN pairing, real-device screenshot & thermal A/B comparison relay for ST-Overclocking Engine & TavernWeave (LAN only; Cloud ST uses offline JSON export).',
 };
 
 const DEFAULT_LAN_PORT = 18910;
+const DEFAULT_UDP_DISCOVERY_PORT = 18911;
 const MAX_RING_EVENTS = 2000;
 const MAX_COMMAND_QUEUE = 50;
-const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_ARTIFACTS = 10;
+const MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MB for PNG screenshots & A/B bundles
 
 const SAFE_COMMANDS = new Set([
   'ping',
@@ -28,6 +31,8 @@ const SAFE_COMMANDS = new Set([
   'toggle_stage_mode',
   'dump_hook_timings',
   'gc_iframes',
+  'capture_screenshot',
+  'run_ab_compare',
 ]);
 
 // Secret scrubbing patterns (server-side defense-in-depth safeguard)
@@ -77,7 +82,8 @@ export function redactSecretsServer(value, seen = new WeakSet(), depth = 0) {
 }
 
 function generatePairingToken(length = 6) {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  // Pure 6-digit numeric PIN for fast mobile keypad pairing on the same Wi-Fi network
+  const alphabet = '0123456789';
   const bytes = crypto.randomBytes(length);
   let token = '';
   for (let i = 0; i < length; i++) {
@@ -131,12 +137,14 @@ function createInitialState() {
       warnCount: 0,
     },
     commandQueue: [],
+    artifacts: [],
     lan: {
       enabled: false,
       requestedPort: DEFAULT_LAN_PORT,
       boundPort: null,
       token: generatePairingToken(6),
       server: null,
+      udpSocket: null,
       sockets: new Set(),
       sseClients: new Set(),
       heartbeatTimer: null,
@@ -410,11 +418,33 @@ function verifyPairingToken(providedToken, expectedToken) {
 }
 
 function extractTokenFromReq(req, parsedUrl) {
-  const queryToken = parsedUrl.searchParams.get('token');
+  const queryToken = parsedUrl.searchParams.get('token') || parsedUrl.searchParams.get('pin');
   if (queryToken) return queryToken;
-  const headerVal = req.headers?.['x-stage-token'];
+  const headerVal = req.headers?.['x-stage-token'] || req.headers?.['x-oce-pin'];
   if (Array.isArray(headerVal)) return headerVal[0] || '';
   return headerVal || '';
+}
+
+function storeDiagnosticArtifact(rawArtifact = {}) {
+  const kind = String(rawArtifact.kind || 'generic');
+  const entry = {
+    id: rawArtifact.id || `art_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    kind,
+    createdAt: new Date().toISOString(),
+    cmdId: rawArtifact.cmdId || null,
+    payload: rawArtifact.payload || {},
+  };
+  state.artifacts.push(entry);
+  if (state.artifacts.length > MAX_ARTIFACTS) {
+    state.artifacts.splice(0, state.artifacts.length - MAX_ARTIFACTS);
+  }
+  broadcastSse('artifact', {
+    id: entry.id,
+    kind: entry.kind,
+    createdAt: entry.createdAt,
+    cmdId: entry.cmdId,
+  });
+  return entry;
 }
 
 function pushSamples(arr, val, maxLen = 40) {
@@ -584,13 +614,16 @@ function getLanStatusPayload() {
 
   return {
     lanEnabled: state.lan.enabled,
+    lanOnlyNotice: '6 位 PIN 码远程配对仅支持同一局域网/同一 Wi-Fi；云酒馆/公网部署暂不支持远程配对，请使用离线 JSON 诊断包导出。',
     host: '0.0.0.0',
     port: activePort,
+    pin: token,
     token,
     lanIps,
     lanUrls,
     apiBundleUrls,
     eventCount: state.logs.length,
+    artifactCount: state.artifacts.length,
     connectedClients: state.lan.sseClients.size,
   };
 }
@@ -602,7 +635,7 @@ async function handleLanHttpRequest(req, res) {
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Stage-Token',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Stage-Token, X-OCE-Pin',
   };
 
   if (req.method === 'OPTIONS') {
@@ -631,6 +664,38 @@ async function handleLanHttpRequest(req, res) {
   }
 
   const pathname = parsedUrl.pathname;
+
+  // 0. GET /api/hello -> Fast PIN discovery handshake for TavernWeave (`oce-lan-bridge.mjs`)
+  if (req.method === 'GET' && pathname === '/api/hello') {
+    sendJson(res, 200, {
+      ok: true,
+      mode: 'oce-server-plugin',
+      service: 'st-overclocking-engine',
+      port: state.lan.boundPort || DEFAULT_LAN_PORT,
+      environment: state.sessionMeta,
+      artifactCount: state.artifacts.length,
+    }, corsHeaders);
+    return;
+  }
+
+  // 0b. GET /api/artifacts & POST /api/artifact -> Real-device screenshots & A/B thermal comparison bundles
+  if (req.method === 'GET' && pathname === '/api/artifacts') {
+    const kindFilter = parsedUrl.searchParams.get('kind');
+    const items = kindFilter ? state.artifacts.filter((a) => a.kind === kindFilter) : state.artifacts;
+    sendJson(res, 200, { ok: true, count: items.length, artifacts: items }, corsHeaders);
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/api/artifact') {
+    try {
+      const body = await readJsonBody(req);
+      const saved = storeDiagnosticArtifact(body);
+      sendJson(res, 200, { ok: true, id: saved.id, kind: saved.kind, createdAt: saved.createdAt }, corsHeaders);
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message }, corsHeaders);
+    }
+    return;
+  }
 
   // 1. GET / -> PC Remote Diagnostic Console HTML UI
   if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
@@ -764,6 +829,13 @@ async function stopLanServer() {
   }
   state.lan.sseClients.clear();
 
+  if (state.lan.udpSocket) {
+    try {
+      state.lan.udpSocket.close();
+    } catch {}
+    state.lan.udpSocket = null;
+  }
+
   const srv = state.lan.server;
   state.lan.server = null;
   state.lan.enabled = false;
@@ -818,6 +890,35 @@ async function startLanServer(requestedPort = DEFAULT_LAN_PORT) {
   state.lan.enabled = true;
   state.lan.requestedPort = targetPort;
   state.lan.boundPort = boundPort;
+
+  // Best-effort UDP LAN PIN auto-discovery responder (`0.0.0.0:18911`) so TW PC CLI pairs by 6-digit PIN in <15ms
+  try {
+    const udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    udp.on('error', () => {
+      try { udp.close(); } catch {}
+    });
+    udp.on('message', (msg, rinfo) => {
+      try {
+        const data = JSON.parse(msg.toString('utf8'));
+        if (data?.magic === 'OCE_TW_DISCOVER_V1' && verifyPairingToken(String(data.pin || ''), state.lan.token)) {
+          const reply = Buffer.from(JSON.stringify({
+            magic: 'OCE_TW_HERE_V1',
+            mode: 'oce-server-plugin',
+            port: boundPort,
+            lanIps: enumerateLanIpv4Addresses(),
+          }));
+          udp.send(reply, rinfo.port, rinfo.address);
+        }
+      } catch {
+        // Ignore malformed UDP packets on LAN
+      }
+    });
+    udp.bind(DEFAULT_UDP_DISCOVERY_PORT, '0.0.0.0');
+    if (typeof udp.unref === 'function') udp.unref();
+    state.lan.udpSocket = udp;
+  } catch {
+    state.lan.udpSocket = null;
+  }
 
   state.lan.heartbeatTimer = setInterval(() => {
     for (const clientRes of state.lan.sseClients) {
@@ -887,6 +988,22 @@ export async function init(router) {
   router.get('/bundle', (_req, res) => {
     const bundle = buildDiagnosticBundle(state);
     sendJson(res, 200, bundle);
+  });
+
+  // POST /api/plugins/st-stage-host/artifact (Frontend uploads screenshot / A/B thermal report)
+  router.post('/artifact', async (req, res) => {
+    try {
+      const body = await readJsonBody(req);
+      const saved = storeDiagnosticArtifact(body);
+      sendJson(res, 200, { ok: true, id: saved.id, kind: saved.kind, createdAt: saved.createdAt });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: `Artifact upload failed: ${err.message}` });
+    }
+  });
+
+  // GET /api/plugins/st-stage-host/artifacts
+  router.get('/artifacts', (_req, res) => {
+    sendJson(res, 200, { ok: true, count: state.artifacts.length, artifacts: state.artifacts });
   });
 }
 

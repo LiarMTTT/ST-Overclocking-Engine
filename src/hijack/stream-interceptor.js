@@ -313,10 +313,10 @@ export function createFastStreamDomView({ bridge }) {
 
     const sheld = bridge.getSheldElement();
     const chatEl = bridge.getChatElement();
-    const parent = sheld || chatEl?.parentElement || doc.body;
+    const parent = chatEl || sheld || doc.body;
     if (!parent) return null;
 
-    rootEl = doc.createElement('div');
+    rootEl = doc.createElement('st-fast-stream');
     rootEl.id = 'st-fast-stream';
     rootEl.className = 'st-fast-stream';
     rootEl.hidden = true;
@@ -376,11 +376,7 @@ export function createFastStreamDomView({ bridge }) {
     surfaceRoot.appendChild(header);
     surfaceRoot.appendChild(textBodyEl);
 
-    if (chatEl && chatEl.parentElement === parent) {
-      parent.insertBefore(rootEl, chatEl.nextSibling);
-    } else {
-      parent.appendChild(rootEl);
-    }
+    parent.appendChild(rootEl);
 
     return rootEl;
   }
@@ -389,11 +385,21 @@ export function createFastStreamDomView({ bridge }) {
     const el = ensureMounted();
     if (!el || !textBodyEl) return;
 
+    const chatEl = bridge.getChatElement();
     const sheld = bridge.getSheldElement();
+    const scrollBox = chatEl || sheld;
+    // Keep `#st-fast-stream` at the very bottom of `#chat` during streaming
+    if (chatEl && el.parentElement === chatEl && chatEl.lastElementChild !== el && chatEl.children?.at?.(-1) !== el) {
+      const lastChild = chatEl.children?.[chatEl.children.length - 1];
+      if (lastChild && lastChild !== el) {
+        chatEl.appendChild(el);
+      }
+    }
+
     let shouldAutoScroll = false;
-    if (sheld) {
-      const distFromBottom = sheld.scrollHeight - sheld.scrollTop - sheld.clientHeight;
-      shouldAutoScroll = distFromBottom < 160;
+    if (scrollBox) {
+      const distFromBottom = (scrollBox.scrollHeight || 0) - (scrollBox.scrollTop || 0) - (scrollBox.clientHeight || 0);
+      shouldAutoScroll = distFromBottom < 180;
     }
 
     if (el.hidden) el.hidden = false;
@@ -410,8 +416,8 @@ export function createFastStreamDomView({ bridge }) {
     // Pure `textContent` write inside `contain: content` layer: zero HTML parse, zero layout thrash
     textBodyEl.textContent = text;
 
-    if (shouldAutoScroll && sheld) {
-      sheld.scrollTop = sheld.scrollHeight;
+    if (shouldAutoScroll && scrollBox) {
+      scrollBox.scrollTop = scrollBox.scrollHeight;
     }
   }
 

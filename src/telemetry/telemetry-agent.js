@@ -8,11 +8,35 @@ import {
   extractTagSkeleton,
   scrubSecretsInString,
 } from './sanitizer.js';
+import {
+  captureViewportScreenshot,
+  captureViewportLayoutMap,
+} from './screen-capture.js';
+import {
+  sampleThermalAndPowerState,
+  computeThermalLoadScore,
+  measureRuntimePhase,
+  runAutomatedAbComparison,
+} from './perf-ab-monitor.js';
 
-export { sanitizePayload, extractTagSkeleton, scrubSecretsInString };
+export {
+  sanitizePayload,
+  extractTagSkeleton,
+  scrubSecretsInString,
+  captureViewportScreenshot,
+  captureViewportLayoutMap,
+  sampleThermalAndPowerState,
+  computeThermalLoadScore,
+  measureRuntimePhase,
+  runAutomatedAbComparison,
+};
 
 const DEFAULT_PLUGIN_BASE = '/api/plugins/st-stage-host';
+const DEFAULT_TW_HUB_PORT = 18920;
+const TW_LAST_HOST_STORAGE_KEY = 'st_oce_tw_last_host';
 const DEFAULT_MAX_EVENTS = 2000;
+export const CLOUD_TAVERN_LAN_NOTICE =
+  '⚠️ 联调范围说明：6 位 PIN 码远程配对仅支持「同一局域网 / 同一 Wi-Fi」（如手机 SillyDroid / Termux 与开发电脑连同一路由器，或同机本地酒馆）。云酒馆 / 公网远程部署暂不支持 PIN 码直连配对（无公网穿透中继）；云酒馆环境请直接使用面板右下角「📥 下载脱敏诊断包 (.json)」离线导出发给开发端排查。';
 
 function nowMs(perf) {
   return perf && typeof perf.now === 'function' ? perf.now() : Date.now();
@@ -202,10 +226,24 @@ export class StageTelemetryAgent {
       includeRawSnippets: Boolean(options.includeRawSnippets),
     };
 
-    // Optional host callbacks for ST-StageHost integration
+    // Optional host callbacks for ST-Overclocking Engine integration
     this.onToggleStageMode = typeof options.onToggleStageMode === 'function' ? options.onToggleStageMode : null;
     this.onGcIframes = typeof options.onGcIframes === 'function' ? options.onGcIframes : null;
+    this.getHost = typeof options.getHost === 'function' ? options.getHost : null;
     this.stContext = options.stContext || null;
+
+    // TavernWeave (TW) PC Receiver Hub Direct Wi-Fi PIN Pairing State (works with ZERO backend plugin on SillyDroid!)
+    this.twHub = {
+      connected: false,
+      hubUrl: '',
+      pin: '',
+      hostIp: '',
+      port: DEFAULT_TW_HUB_PORT,
+      lastSyncAt: null,
+      lastError: '',
+    };
+    this.lastScreenshot = null;
+    this.lastAbReport = null;
 
     // Ring buffer & pending upload queue
     this.logs = [];
@@ -1136,6 +1174,225 @@ export class StageTelemetryAgent {
     return await res.json();
   }
 
+  async uploadDiagnosticArtifact(kind, payload, cmdId = null) {
+    const body = { kind, cmdId, payload };
+    const results = [];
+
+    // 1. Upload to paired TavernWeave PC Hub over Wi-Fi if connected
+    if (this.twHub.connected && this.twHub.hubUrl && this.fetchFn) {
+      try {
+        const url = `${this.twHub.hubUrl}/oce-hub/artifact?pin=${encodeURIComponent(this.twHub.pin)}`;
+        const res = await this.fetchFn(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-OCE-Pin': this.twHub.pin },
+          body: JSON.stringify(body),
+        });
+        results.push({ channel: 'tw-hub', ok: res.ok, status: res.status });
+      } catch (err) {
+        results.push({ channel: 'tw-hub', ok: false, error: err.message });
+      }
+    }
+
+    // 2. Upload to local Server Plugin if installed
+    if (this._serverAvailable !== false && this.fetchFn) {
+      try {
+        const res = await this.fetchFn(`${this.pluginBaseUrl}/artifact`, {
+          method: 'POST',
+          headers: this._getRequestHeaders(),
+          body: JSON.stringify(body),
+        });
+        if (res.ok) this._serverAvailable = true;
+        results.push({ channel: 'server-plugin', ok: res.ok, status: res.status });
+      } catch (err) {
+        results.push({ channel: 'server-plugin', ok: false, error: err.message });
+      }
+    }
+
+    return results;
+  }
+
+  async captureAndSendScreenshot({ cmdId = null } = {}) {
+    const shot = await captureViewportScreenshot({
+      windowObj: this.win,
+      documentObj: this.doc,
+      redactChatText: this.privacy.redactChatText,
+    });
+    this.lastScreenshot = shot;
+    this.recordEvent({
+      level: shot.ok ? 'INFO' : 'WARN',
+      category: 'PERF',
+      code: 'SCREENSHOT_CAPTURED',
+      message: shot.ok
+        ? `Real-device viewport screenshot captured (${shot.width}x${shot.height}, visibleFloors=${shot.layoutMap?.checks?.visibleMesCount ?? 0})`
+        : `Screenshot capture failed: ${shot.error || 'unknown'}`,
+    });
+    if (shot.ok) {
+      await this.uploadDiagnosticArtifact('screenshot', shot, cmdId);
+    }
+    return shot;
+  }
+
+  async runAndSendAbComparison({ cmdId = null, phaseDurationMs = 1500 } = {}) {
+    const hostInstance = this.getHost?.() || this.win?.STOverclockingEngine || this.win?.STStageHost || null;
+    const report = await runAutomatedAbComparison({
+      win: this.win,
+      doc: this.doc,
+      host: hostInstance,
+      captureScreenshotFn: captureViewportScreenshot,
+      phaseDurationMs,
+      redactChatText: this.privacy.redactChatText,
+    });
+    this.lastAbReport = report;
+    this.recordEvent({
+      level: 'INFO',
+      category: 'PERF',
+      code: 'AB_BENCHMARK_COMPLETED',
+      message: `OCE A/B Thermal & Perf Compare done: DOM ${report.deltas.domNodesDeltaPct ?? 0}%, ThermalLoad ${report.deltas.thermalLoadDeltaPct ?? 0}%, FPS ${report.nativeOff.avgFps} -> ${report.oceOn.avgFps}`,
+    });
+    await this.uploadDiagnosticArtifact('ab-report', report, cmdId);
+    return report;
+  }
+
+  /**
+   * Pairs pure-frontend OCE (e.g. SillyDroid / Mobile Browser) directly with a TavernWeave PC Receiver Hub
+   * on the same Wi-Fi using ONLY a 6-digit numeric PIN (plus optional IP hint fallback).
+   */
+  async pairWithTwHub({ pin, hostHint = '', port = DEFAULT_TW_HUB_PORT } = {}) {
+    const cleanPin = String(pin || '').trim();
+    if (!/^\d{6}$/.test(cleanPin)) {
+      throw new Error('请输入有效的 6 位纯数字 PIN 码');
+    }
+    if (!this.fetchFn) {
+      throw new Error('当前环境不支持 fetch 网络请求');
+    }
+
+    const targetPort = Number(port) || DEFAULT_TW_HUB_PORT;
+    const candidates = [];
+    const addCandidate = (ip) => {
+      const s = String(ip || '').trim().replace(/^https?:\/\//i, '').replace(/:\d+.*$/, '');
+      if (s && !candidates.includes(s)) candidates.push(s);
+    };
+
+    if (hostHint) addCandidate(hostHint);
+    try {
+      const remembered = this.win?.localStorage?.getItem?.(TW_LAST_HOST_STORAGE_KEY);
+      if (remembered) addCandidate(remembered);
+    } catch {}
+
+    const locHost = String(this.win?.location?.hostname || '').trim();
+    if (locHost && locHost !== 'localhost' && locHost !== '127.0.0.1') {
+      addCandidate(locHost);
+      const m = /^(\d+\.\d+\.\d+)\.\d+$/.exec(locHost);
+      if (m) {
+        for (let i = 2; i <= 254; i += 1) addCandidate(`${m[1]}.${i}`);
+      }
+    }
+    addCandidate('127.0.0.1');
+    addCandidate('localhost');
+
+    // Common home/router Wi-Fi /24 priority addresses (gateway neighbors where Windows/Mac dev PCs typically lease DHCP)
+    for (const prefix of ['192.168.31', '192.168.1', '192.168.0', '192.168.3', '192.168.2', '192.168.50', '10.0.0']) {
+      for (const hostNum of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 20, 50, 88, 100, 101, 102, 103, 104, 105, 106, 108, 110, 120, 128, 150, 168, 200]) {
+        addCandidate(`${prefix}.${hostNum}`);
+      }
+    }
+
+    let sawPinMismatch = false;
+    const probeOne = async (ip, timeoutMs = 420) => {
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      try {
+        const base = `http://${ip}:${targetPort}`;
+        const res = await this.fetchFn(`${base}/oce-hub/hello?pin=${encodeURIComponent(cleanPin)}`, {
+          method: 'GET',
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+        });
+        if (res.status === 401) {
+          sawPinMismatch = true;
+          return null;
+        }
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data?.ok && data?.service === 'tw-oce-hub') {
+          return { ip, base, data };
+        }
+      } catch {
+        // Unreachable host
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      return null;
+    };
+
+    const explicitHintIp = hostHint
+      ? String(hostHint).trim().replace(/^https?:\/\//i, '').replace(/:\d+.*$/, '')
+      : '';
+
+    // Fast priority pass on top 6 candidates first (instant <50ms if localhost, explicit hint, or cached PC IP!)
+    const fastBatch = candidates.slice(0, 6);
+    for (const fastIp of fastBatch) {
+      const hit = await probeOne(fastIp, 650);
+      if (hit) {
+        return this._finalizeTwHubConnection(hit.ip, targetPort, hit.base, cleanPin);
+      }
+      if (explicitHintIp && fastIp === explicitHintIp && sawPinMismatch) {
+        this.twHub.connected = false;
+        this.twHub.lastError = '6 位 PIN 码不匹配，请核对电脑终端显示的 6 位数字。';
+        throw new Error(this.twHub.lastError);
+      }
+    }
+
+    // Parallel wave scan across remaining LAN candidates (batch size 28)
+    const rest = candidates.slice(6);
+    const BATCH = 28;
+    for (let offset = 0; offset < rest.length; offset += BATCH) {
+      const slice = rest.slice(offset, offset + BATCH);
+      const results = await Promise.all(slice.map((ip) => probeOne(ip, 380)));
+      const hit = results.find(Boolean);
+      if (hit) {
+        return this._finalizeTwHubConnection(hit.ip, targetPort, hit.base, cleanPin);
+      }
+    }
+
+    this.twHub.connected = false;
+    this.twHub.lastError = '未在当前局域网扫到匹配该 6 位 PIN 码的电脑接收台（请确认手机与电脑连同一 Wi-Fi，或展开下方填入电脑局域网 IP）。';
+    throw new Error(this.twHub.lastError);
+  }
+
+  async _finalizeTwHubConnection(ip, port, hubUrl, pin) {
+    this.twHub = {
+      connected: true,
+      hubUrl,
+      pin,
+      hostIp: ip,
+      port,
+      lastSyncAt: new Date().toISOString(),
+      lastError: '',
+    };
+    try {
+      this.win?.localStorage?.setItem?.(TW_LAST_HOST_STORAGE_KEY, ip);
+    } catch {}
+    this.recordEvent({
+      level: 'INFO',
+      category: 'HOOK',
+      code: 'TW_HUB_PAIRED',
+      message: `Paired with TavernWeave PC Receiver at ${hubUrl} via 6-digit PIN`,
+    });
+    await this.flush();
+    return { ok: true, ...this.twHub };
+  }
+
+  disconnectTwHub() {
+    this.twHub.connected = false;
+    this.twHub.hubUrl = '';
+    this.twHub.pin = '';
+    return { ...this.twHub };
+  }
+
+  getTwHubStatus() {
+    return { ...this.twHub };
+  }
+
   async executeRemoteCommand(cmdObj) {
     if (!cmdObj || !cmdObj.command) return null;
     const { cmdId, command } = cmdObj;
@@ -1194,6 +1451,17 @@ export class StageTelemetryAgent {
       return { ok: true, reclaimed };
     }
 
+    if (command === 'capture_screenshot') {
+      const shot = await this.captureAndSendScreenshot({ cmdId });
+      return { ok: shot.ok, width: shot.width, height: shot.height };
+    }
+
+    if (command === 'run_ab_compare') {
+      const durationMs = Number(cmdObj.args?.phaseDurationMs) || 1500;
+      const report = await this.runAndSendAbComparison({ cmdId, phaseDurationMs: durationMs });
+      return { ok: true, deltas: report.deltas };
+    }
+
     return { ok: false, error: `Unknown command: ${command}` };
   }
 
@@ -1204,20 +1472,63 @@ export class StageTelemetryAgent {
   async flush() {
     if (!this.fetchFn) return { ok: false, offline: true };
 
+    const thermalSnap = await sampleThermalAndPowerState(this.win, this.doc);
+    const hostTele = (this.getHost?.() || this.win?.STOverclockingEngine)?.getTelemetry?.() || {};
+    const enrichedPerf = {
+      ...this.perfMetrics,
+      ...(hostTele.maxAnchorDriftPx !== undefined ? { maxAnchorDriftPx: hostTele.maxAnchorDriftPx } : {}),
+      ...(hostTele.frozenMesCount !== undefined ? { frozenMesCount: hostTele.frozenMesCount } : {}),
+      ...(hostTele.unloadedMesCount !== undefined ? { unloadedMesCount: hostTele.unloadedMesCount } : {}),
+      thermalStatus: thermalSnap.thermalStatus,
+      batteryPercent: thermalSnap.batteryPercent,
+      powerSaveMode: thermalSnap.powerSaveMode,
+      usedJsHeapMb: thermalSnap.usedJsHeapMb,
+    };
+
     const batch = this.pendingUpload.splice(0, this.pendingUpload.length);
     const payload = sanitizePayload(
       {
         environment: {
           ...this.environment,
+          sillyDroidDetected: thermalSnap.sillyDroidDetected,
+          browserEngine: thermalSnap.browserEngine,
           redactChatText: this.privacy.redactChatText,
           includeRawSnippets: this.privacy.includeRawSnippets,
         },
         hookHealth: this.hookHealth,
-        perfMetrics: this.perfMetrics,
+        perfMetrics: enrichedPerf,
         events: batch,
       },
       this.privacy
     );
+
+    // Channel A: Direct push to paired TavernWeave PC Receiver Hub over Wi-Fi (works with 0 server plugin on phone!)
+    if (this.twHub.connected && this.twHub.hubUrl) {
+      try {
+        const hubRes = await this.fetchFn(`${this.twHub.hubUrl}/oce-hub/ingest?pin=${encodeURIComponent(this.twHub.pin)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-OCE-Pin': this.twHub.pin },
+          body: JSON.stringify(payload),
+        });
+        if (hubRes.ok) {
+          this.twHub.lastSyncAt = new Date().toISOString();
+          const hubJson = await hubRes.json();
+          if (Array.isArray(hubJson.commands) && hubJson.commands.length > 0) {
+            for (const cmd of hubJson.commands) {
+              await this.executeRemoteCommand(cmd);
+            }
+          }
+          if (this._serverAvailable === false) {
+            return hubJson;
+          }
+        } else if (hubRes.status === 401) {
+          this.twHub.connected = false;
+          this.twHub.lastError = 'PIN 码已失效或电脑端已重启，请重新输入新 PIN 码配对。';
+        }
+      } catch (err) {
+        this.twHub.lastError = err.message;
+      }
+    }
 
     try {
       const res = await this.fetchFn(`${this.pluginBaseUrl}/ingest`, {
@@ -1291,19 +1602,78 @@ export async function renderDiagnosticsModal(agent, options = {}) {
   const overlay = doc.createElement('div');
   overlay.id = 'st-stage-telemetry-modal';
   overlay.style.cssText =
-    'position:fixed;inset:0;z-index:99999;background:rgba(5,8,14,0.78);display:flex;align-items:center;justify-content:center;padding:14px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#e6edf3;';
+    'position:fixed;top:0;left:0;width:100vw;height:100vh;width:100dvw;height:100dvh;z-index:99999;background:rgba(5,8,14,0.78);display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 10px;box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#e6edf3;';
 
   const card = doc.createElement('div');
   card.style.cssText =
-    'width:min(760px,100%);max-height:88vh;overflow-y:auto;background:#131822;border:1px solid #28354a;border-radius:12px;padding:16px 18px;box-shadow:0 20px 50px rgba(0,0,0,0.65);display:flex;flex-direction:column;gap:12px;font-size:13px;';
+    'width:min(760px,100%);margin:auto 0;box-sizing:border-box;background:#131822;border:1px solid #28354a;border-radius:12px;padding:14px 16px;box-shadow:0 20px 50px rgba(0,0,0,0.65);display:flex;flex-direction:column;gap:12px;font-size:13px;';
 
   const pluginStatus = await agent.probeServerPlugin();
   let lanState = pluginStatus;
+  let pairStatusMsg = '';
+  let abRunning = false;
+
+  let rememberedHost = '';
+  try {
+    rememberedHost = agent?.win?.localStorage?.getItem?.(TW_LAST_HOST_STORAGE_KEY) || '';
+  } catch {}
 
   function renderModalContent() {
     const bundle = agent.exportDiagnosticBundle();
     const hints = bundle.bottleneckHints || [];
     const recentLogs = (bundle.logs || []).slice(-60);
+    const tw = agent.getTwHubStatus ? agent.getTwHubStatus() : { connected: false };
+    const ab = agent.lastAbReport;
+
+    const cloudNoticeHtml = `
+      <div style="padding:9px 12px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.42);border-radius:8px;color:#fde68a;font-size:12px;line-height:1.5;">
+        <strong>${CLOUD_TAVERN_LAN_NOTICE}</strong>
+      </div>
+    `;
+
+    const twPinCardHtml = `
+      <div style="padding:12px;background:#152234;border:1px solid #2e4b73;border-radius:8px;display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+          <div>
+            <strong style="color:#7dd3fc;">🔢 同 Wi-Fi 6 位 PIN 码直连电脑 TavernWeave (推荐 · 手机免装后端插件)</strong>
+            <div style="color:#94a3b8;font-size:12px;margin-top:2px;">在电脑运行 TW 的 <code>oce-lan-bridge.mjs serve</code> 获取 6 位数字 PIN 码，填入下方即可把实机截图、日志与性能发热对比直传电脑。</div>
+          </div>
+          <span style="padding:2px 9px;border-radius:999px;font-size:11.5px;background:${tw.connected ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.15)'};color:${tw.connected ? '#86efac' : '#cbd5e1'};border:1px solid ${tw.connected ? 'rgba(34,197,94,0.45)' : 'rgba(148,163,184,0.3)'};">
+            ${tw.connected ? `🟢 已配对 PC (${tw.hostIp}:${tw.port})` : '⚪ 未连接 PC 接收台'}
+          </span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <input id="st-oce-pin-input" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位数字 PIN 码" value="${tw.pin || ''}"
+            style="width:165px;padding:6px 10px;border-radius:6px;border:1px solid #3b5578;background:#0b1220;color:#f8fafc;font-family:monospace;font-size:14px;letter-spacing:2px;" />
+          <input id="st-oce-host-hint" type="text" placeholder="可选: 电脑 IP (同网自动扫不到时填)" value="${tw.hostIp || rememberedHost}"
+            style="flex:1 1 190px;padding:6px 10px;border-radius:6px;border:1px solid #2b3c54;background:#0b1220;color:#cbd5e1;font-size:12px;" />
+          ${
+            tw.connected
+              ? `<button data-act="tw-disconnect" style="cursor:pointer;padding:6px 12px;border-radius:6px;border:1px solid #ef4444;background:rgba(239,68,68,0.16);color:#fca5a5;font-weight:600;">⏹ 断开配对</button>`
+              : `<button data-act="tw-pair" style="cursor:pointer;padding:6px 14px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.20);color:#bae6fd;font-weight:700;">🔗 PIN 码配对</button>`
+          }
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding-top:2px;">
+          <button data-act="capture-screen" style="cursor:pointer;padding:6px 11px;border-radius:6px;border:1px solid #60a5fa;background:rgba(59,130,246,0.16);color:#bfdbfe;font-weight:600;">📸 抓拍当前实机画面${tw.connected ? '并回传 PC' : ''}</button>
+          <button data-act="run-ab" ${abRunning ? 'disabled' : ''} style="cursor:pointer;padding:6px 11px;border-radius:6px;border:1px solid #34d399;background:rgba(16,185,129,0.16);color:#a7f3d0;font-weight:600;">
+            ${abRunning ? '⏳ 正在自动采样对比中 (~4秒)...' : `🔥 一键对比 OCE 开启前后性能与发热${tw.connected ? ' (直传 PC)' : ''}`}
+          </button>
+        </div>
+        ${pairStatusMsg ? `<div style="font-size:12px;color:#93c5fd;">${pairStatusMsg}</div>` : ''}
+        ${
+          ab
+            ? `<div style="padding:8px 10px;background:#0a101b;border:1px solid #263850;border-radius:6px;font-size:12px;color:#cbd5e1;">
+                <strong style="color:#6ee7b7;">✅ 最新实机 A/B 对比结果：</strong>
+                总 DOM <code>${ab.nativeOff.totalDomNodes} → ${ab.oceOn.totalDomNodes} (${ab.deltas.domNodesDeltaPct ?? 0}%)</code> ｜
+                存活 Iframe <code>${ab.nativeOff.liveIframes} → ${ab.oceOn.liveIframes}</code> ｜
+                平均帧率 <code>${ab.nativeOff.avgFps} → ${ab.oceOn.avgFps} FPS</code> ｜
+                发热负载指数 <code>${ab.nativeOff.thermalLoadScore} → ${ab.oceOn.thermalLoadScore} (${ab.deltas.thermalLoadDeltaPct ?? 0}%)</code> ｜
+                机身热状态 <code>${ab.oceOn.thermalStatusEnd}</code>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
 
     const lanSectionHtml = lanState.available
       ? `
@@ -1323,7 +1693,7 @@ export async function renderDiagnosticsModal(agent, options = {}) {
           ${
             lanState.lanEnabled
               ? `<div style="margin-top:10px;padding:10px;background:#0b0f17;border:1px solid #253347;border-radius:6px;font-family:monospace;font-size:12px;">
-                  <div style="color:#86efac;margin-bottom:4px;">✅ 已在 0.0.0.0:${lanState.port} 开启 (6位配对码: <strong>${lanState.token}</strong>) · 在电脑打开以下任一地址：</div>
+                  <div style="color:#86efac;margin-bottom:4px;">✅ 已在 0.0.0.0:${lanState.port} 开启 (6 位数字 PIN 配对码: <strong style="font-size:14px;letter-spacing:1.5px;">${lanState.token}</strong>) · 电脑运行 <code>node oce-lan-bridge.mjs connect --pin ${lanState.token}</code> 或打开：</div>
                   ${(lanState.lanUrls || []).map((u) => `<div style="margin:3px 0;"><a href="${u}" target="_blank" rel="noreferrer" style="color:#38bdf8;text-decoration:underline;">${u}</a></div>`).join('')}
                   <div style="margin-top:6px;color:#94a3b8;">终端/AGY 直连拉取 JSON: <code>curl "${(lanState.apiBundleUrls && lanState.apiBundleUrls[0]) || ''}"</code></div>
                 </div>`
@@ -1340,10 +1710,12 @@ export async function renderDiagnosticsModal(agent, options = {}) {
 
     card.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #253044;padding-bottom:10px;">
-        <div style="font-weight:700;font-size:15px;">📡 ST-StageHost 远程日志 &amp; 性能诊断中心</div>
+        <div style="font-weight:700;font-size:15px;">📡 酒馆超频引擎 (OCE) × TavernWeave 同网联调 &amp; 性能发热诊断</div>
         <button data-act="close" style="cursor:pointer;background:transparent;border:1px solid #334155;color:#cbd5e1;border-radius:6px;padding:4px 10px;">✕ 关闭</button>
       </div>
 
+      ${cloudNoticeHtml}
+      ${twPinCardHtml}
       ${lanSectionHtml}
 
       <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:8px 12px;background:#181f2c;border-radius:8px;font-size:12px;">
@@ -1408,6 +1780,53 @@ export async function renderDiagnosticsModal(agent, options = {}) {
 
     if (act === 'close') {
       overlay.remove();
+      return;
+    }
+    if (act === 'tw-pair') {
+      const pinEl = card.querySelector('#st-oce-pin-input');
+      const hostEl = card.querySelector('#st-oce-host-hint');
+      const pinVal = pinEl?.value?.trim() || '';
+      const hostVal = hostEl?.value?.trim() || '';
+      pairStatusMsg = '🔍 正在同一 Wi-Fi 网段探测匹配 PIN 码的电脑接收台...';
+      renderModalContent();
+      try {
+        const paired = await agent.pairWithTwHub({ pin: pinVal, hostHint: hostVal });
+        pairStatusMsg = `✅ 配对成功！已连接电脑接收台 ${paired.hubUrl}`;
+      } catch (err) {
+        pairStatusMsg = `❌ ${err.message}`;
+      }
+      renderModalContent();
+      return;
+    }
+    if (act === 'tw-disconnect') {
+      agent.disconnectTwHub();
+      pairStatusMsg = '已断开与电脑接收台的配对。';
+      renderModalContent();
+      return;
+    }
+    if (act === 'capture-screen') {
+      pairStatusMsg = '📸 正在抓拍当前实机视口画面...';
+      renderModalContent();
+      const shot = await agent.captureAndSendScreenshot();
+      pairStatusMsg = shot.ok
+        ? `✅ 已抓拍实机画面 (${shot.width}×${shot.height})${agent.twHub?.connected ? ' 并已实时传回电脑！' : '（配对电脑后可自动回传 PNG）'}`
+        : `❌ 截图失败: ${shot.error || '未知原因'}`;
+      renderModalContent();
+      return;
+    }
+    if (act === 'run-ab') {
+      abRunning = true;
+      pairStatusMsg = '🔥 正在自动执行「OCE 开启 vs 原版酒馆」滑动采样与发热负载对比...';
+      renderModalContent();
+      try {
+        await agent.runAndSendAbComparison({ phaseDurationMs: 1400 });
+        pairStatusMsg = `✅ 开启前后性能与发热 A/B 对比完成${agent.twHub?.connected ? '（完整报告与前后对比截图已传回电脑！）' : '！'}`;
+      } catch (err) {
+        pairStatusMsg = `❌ A/B 测速失败: ${err.message}`;
+      } finally {
+        abRunning = false;
+      }
+      renderModalContent();
       return;
     }
     if (act === 'download-json') {

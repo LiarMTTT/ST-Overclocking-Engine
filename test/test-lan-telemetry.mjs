@@ -20,7 +20,16 @@ import {
   extractTagSkeleton,
   renderDiagnosticsModal,
   formatAiTroubleshootingSummary,
+  CLOUD_TAVERN_LAN_NOTICE,
+  captureViewportLayoutMap,
+  captureViewportScreenshot,
+  sampleThermalAndPowerState,
+  computeThermalLoadScore,
+  runAutomatedAbComparison,
 } from '../src/telemetry/telemetry-agent.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 /**
  * Minimal zero-dependency Express-compatible Router mock matching SillyTavern's src/plugin-loader.js
@@ -391,7 +400,8 @@ async function runTests() {
   assert.equal(initialLanRes.status, 200);
   const initialLanStatus = await initialLanRes.json();
   assert.equal(initialLanStatus.lanEnabled, false, 'LAN Diagnostic Server MUST be OFF by default');
-  assert.equal(initialLanStatus.token.length, 6, '6-char pairing token generated');
+  assert.match(initialLanStatus.token, /^\d{6}$/, '6-digit numeric PIN token generated');
+  assert.ok(String(initialLanStatus.lanOnlyNotice || '').includes('云酒馆'), 'Explicit Cloud-Tavern LAN-only notice present');
 
   console.log('=== [3/7] Simulating Frontend 5-Source Telemetry Capture & Offline Fallback ===');
   const browser = createSimulatedBrowserEnv();
@@ -611,7 +621,228 @@ async function runTests() {
   })();
   assert.equal(postExitStatus, 'CLOSED', 'LAN HTTP server cleanly closed after exit()');
 
-  console.log('\n✅ ALL TELEMETRY, SANITIZER, LAN HTTP/SSE & COMMAND TESTS PASSED!');
+  console.log('=== [8/8] Verifying 6-Digit PIN Pure-Frontend TW Hub Pairing, Screenshot & Thermal A/B Comparison ===');
+  assert.ok(CLOUD_TAVERN_LAN_NOTICE.includes('云酒馆'), 'CLOUD_TAVERN_LAN_NOTICE explicitly documents Cloud ST boundary');
+
+  // Enhance simulated browser with 2D canvas mock + SillyDroid thermal bridge + bounding rects
+  const browser2 = createSimulatedBrowserEnv();
+  const TINY_PNG_DATA_URL =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const origCreateEl = browser2.doc.createElement.bind(browser2.doc);
+  browser2.doc.createElement = (tag) => {
+    const el = origCreateEl(tag);
+    el.getBoundingClientRect = () => ({ left: 6, top: 60, right: 406, bottom: 320, width: 400, height: 260 });
+    if (String(tag).toLowerCase() === 'canvas') {
+      el.width = 412;
+      el.height = 915;
+      el.getContext = () => ({
+        scale() {},
+        save() {},
+        restore() {},
+        beginPath() {},
+        rect() {},
+        moveTo() {},
+        lineTo() {},
+        arcTo() {},
+        quadraticCurveTo() {},
+        closePath() {},
+        clip() {},
+        fill() {},
+        stroke() {},
+        fillRect() {},
+        strokeRect() {},
+        fillText() {},
+        drawImage() {},
+        measureText: (txt) => ({ width: String(txt || '').length * 7 }),
+        createLinearGradient: () => ({ addColorStop() {} }),
+      });
+      el.toDataURL = () => TINY_PNG_DATA_URL;
+    }
+    return el;
+  };
+  browser2.doc.querySelector = (sel) => browser2.doc.querySelectorAll(sel)[0] || null;
+  for (const existingEl of [browser2.doc.body, browser2.chatEl, browser2.floor42, browser2.iframe42]) {
+    existingEl.getBoundingClientRect = () => ({ left: 6, top: 80, right: 406, bottom: 380, width: 400, height: 300 });
+    existingEl.querySelector = (sel) => existingEl.querySelectorAll(sel)[0] || null;
+  }
+  browser2.win.innerWidth = 412;
+  browser2.win.innerHeight = 915;
+  browser2.win.devicePixelRatio = 2;
+  browser2.win.getComputedStyle = () => ({
+    display: 'block',
+    visibility: 'visible',
+    opacity: '1',
+    backgroundColor: 'rgb(22, 27, 38)',
+    backgroundImage: 'none',
+    borderColor: 'rgba(255,255,255,0.1)',
+    borderTopColor: 'rgba(255,255,255,0.1)',
+    borderTopWidth: '1px',
+    borderTopLeftRadius: '12px',
+    color: '#e2e8f0',
+    fontSize: '14px',
+    fontWeight: '400',
+    fontFamily: 'sans-serif',
+    lineHeight: '20px',
+    paddingLeft: '12px',
+    paddingRight: '12px',
+    paddingTop: '10px',
+    overflow: 'visible',
+    overflowX: 'visible',
+    overflowY: 'visible',
+  });
+
+  // Simulate real SillyDroid Android getSystemInfo() schema: { power: { thermalStatus, powerSaveMode }, battery: { levelPercent, charging } }
+  let oceEnabledSim = true;
+  browser2.win.SillyDroidAndroidHostBridge = {
+    getSystemInfo: () => JSON.stringify({
+      power: {
+        thermalStatus: oceEnabledSim ? 'NONE' : 'MODERATE',
+        powerSaveMode: false,
+      },
+      battery: {
+        levelPercent: 84,
+        charging: false,
+      },
+    }),
+  };
+
+  const thermalOn = await sampleThermalAndPowerState(browser2.win);
+  assert.equal(thermalOn.thermalStatus, 'NONE');
+  assert.equal(thermalOn.batteryPercent, 84);
+  const highScore = computeThermalLoadScore({
+    domNodes: 32000,
+    liveIframes: 95,
+    tbtMsPerSec: 320,
+    p95FrameGapMs: 85,
+  });
+  const lowScore = computeThermalLoadScore({
+    domNodes: 190,
+    liveIframes: 2,
+    tbtMsPerSec: 0,
+    p95FrameGapMs: 16.7,
+  });
+  assert.ok(highScore > lowScore + 45, `Expected high thermal score (${highScore}) >> low score (${lowScore})`);
+
+  const shotCheck = await captureViewportScreenshot({ windowObj: browser2.win, documentObj: browser2.doc });
+  assert.equal(shotCheck.ok, true);
+  assert.ok(shotCheck.dataUrl.startsWith('data:image/png;base64,'));
+  const layoutCheck = captureViewportLayoutMap({ windowObj: browser2.win, documentObj: browser2.doc });
+  assert.equal(layoutCheck.viewport.width, 412);
+
+  // Test live pairing with TavernWeave oce-lan-bridge.mjs Receiver Hub if available in sibling workspace,
+  // or self-contained /oce-hub/* mock server when running standalone
+  const twBridgeCandidate = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')),
+    '../../../../TavernWeave/skills/sillytavern-runtime-debug/scripts/oce-lan-bridge.mjs'
+  );
+
+  const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oce-tw-pin-test-'));
+  let closeTwHub = null;
+  let twHubPort = 0;
+  const testPin = '482915';
+
+  if (fs.existsSync(twBridgeCandidate)) {
+    const twUrl = new URL(`file:///${twBridgeCandidate.replace(/\\/g, '/')}`).href;
+    const twMod = await import(twUrl);
+    const hub = await twMod.startTwOceReceiverHub({
+      pin: testPin,
+      port: 0,
+      outDir: tmpOutDir,
+      quiet: true,
+    });
+    twHubPort = hub.port;
+    closeTwHub = () => hub.close();
+  } else {
+    // Standalone fallback mini-hub implementing the exact same /oce-hub/* 6-digit PIN contract
+    const fallbackHub = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        const parsed = body ? JSON.parse(body) : {};
+        const pin = u.searchParams.get('pin') || req.headers['x-oce-pin'] || parsed.pin;
+        if (pin !== testPin) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({ ok: false, error: 'Invalid 6-digit PIN' }));
+          return;
+        }
+        if (u.pathname === '/oce-hub/hello') {
+          res.end(JSON.stringify({ ok: true, service: 'tw-oce-hub' }));
+        } else if (u.pathname === '/oce-hub/ingest') {
+          res.end(JSON.stringify({ ok: true, commands: [] }));
+        } else if (u.pathname === '/oce-hub/artifact') {
+          if (parsed.kind === 'screenshot') {
+            fs.writeFileSync(path.join(tmpOutDir, 'latest-screenshot.png'), Buffer.from('PNG'));
+          } else if (parsed.kind === 'ab-report') {
+            fs.writeFileSync(path.join(tmpOutDir, 'latest-ab-report.md'), String(parsed.payload?.markdownSummary || '# AB'));
+          }
+          res.end(JSON.stringify({ ok: true, kind: parsed.kind }));
+        }
+      });
+    });
+    await new Promise((r) => fallbackHub.listen(0, '127.0.0.1', r));
+    twHubPort = fallbackHub.address().port;
+    closeTwHub = () => new Promise((r) => fallbackHub.close(r));
+  }
+
+  const mobileAgent = createTelemetryAgent({
+    windowObj: browser2.win,
+    documentObj: browser2.doc,
+    consoleObj: { error() {}, warn() {} },
+    pluginBaseUrl: 'http://127.0.0.1:9/unreachable',
+    flushIntervalMs: 0,
+    getHost: () => ({
+      isStageModeEnabled: () => oceEnabledSim,
+      enableStageMode() {
+        oceEnabledSim = true;
+      },
+      disableStageMode() {
+        oceEnabledSim = false;
+      },
+      getHardwareProfile: () => ({
+        deviceCategoryLabel: '安卓手机 (SillyDroid)',
+        chipModel: 'Snapdragon 8 Gen 3',
+        sillyDroid: { detected: true },
+      }),
+      getDiagnostics: () => ({
+        enabled: oceEnabledSim,
+        tierLabel: '旗舰档',
+        activeRange: '0..0',
+        frozenCount: 0,
+        unloadedCount: 0,
+      }),
+    }),
+  });
+
+  try {
+    // Verify wrong PIN fails immediately (<50ms) with clear PIN mismatch error
+    await assert.rejects(
+      () => mobileAgent.pairWithTwHub({ pin: '999999', hostHint: '127.0.0.1', port: twHubPort }),
+      /PIN/
+    );
+
+    // Verify valid 6-digit PIN pairs pure-frontend OCE with PC TW Receiver Hub
+    const goodPair = await mobileAgent.pairWithTwHub({ pin: testPin, hostHint: '127.0.0.1', port: twHubPort });
+    assert.equal(goodPair.ok, true, 'Pure-frontend 6-digit PIN pairing succeeded');
+
+    const shotUpload = await mobileAgent.captureAndSendScreenshot({ reason: 'unit-test' });
+    assert.equal(shotUpload.ok, true, 'Screenshot captured and uploaded to TW Hub');
+
+    const abReport = await mobileAgent.runAndSendAbComparison({ phaseDurationMs: 120 });
+    assert.equal(abReport.schemaVersion, 1, 'A/B Performance & Thermal comparison completed and uploaded to TW Hub');
+    assert.equal(abReport.oceOn.thermalStatusEnd, 'NONE');
+    assert.equal(abReport.nativeOff.thermalStatusEnd, 'MODERATE');
+
+    assert.ok(fs.existsSync(path.join(tmpOutDir, 'latest-screenshot.png')), 'latest-screenshot.png saved on PC');
+    assert.ok(fs.existsSync(path.join(tmpOutDir, 'latest-ab-report.md')), 'latest-ab-report.md saved on PC');
+  } finally {
+    mobileAgent.destroy();
+    if (closeTwHub) await closeTwHub();
+    fs.rmSync(tmpOutDir, { recursive: true, force: true });
+  }
+
+  console.log('\n✅ ALL TELEMETRY, 6-DIGIT PIN PAIRING, SCREENSHOT & THERMAL A/B TESTS PASSED (8/8 suites)!');
 }
 
 runTests().catch((err) => {

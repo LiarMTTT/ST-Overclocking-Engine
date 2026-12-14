@@ -1,24 +1,43 @@
 /**
  * @file src/stage/virtual-history.js
- * O(1)-DOM-Pool / O(log N)-Index Variable-Height Virtual Scroll History Rail (`#st-virtual-history`).
+ * ST-Overclocking Engine v0.5.0 — Native `#chat` In-Place 3-Zone Viewport Sliding Window
+ * (`Active` <-> `Frozen` <-> `Unloaded`) & Dual-Layer Finger Scroll-Anchor Lock Engine.
  *
- * Mounted directly inside `#sheld` right BEFORE `#chat` (`sheld.insertBefore(vhRoot, chatEl)`):
- * - `#sheld > #chat > .mes` hierarchy is NEVER re-parented or moved (0 iframe reloads).
- * - `#sheld` acts as the single unified scroll container under `body.st-stage-mode`.
- * - Renders ONLY the visible ~10-16 historical floors (`0 .. cutoffIndex - 1`, `overscan = 4`)
- *   using a Fenwick Tree (Binary Indexed Tree) prefix-sum height index + `ResizeObserver`.
- * - Strips heavy ` ```html `, `<script>`, `<iframe>`, and `<style>` sandbox blocks into a lightweight
- *   preview badge with `[⚡ 唤醒此楼沙箱]` (`tailWindow.hydrateFloor(mesId)`), guaranteeing 0 zombie iframes
- *   across 2,000+ floors.
+ * Architectural design:
+ * - Zero fake `.st-vh-card` DOM: every visible floor is a 100% genuine native SillyTavern `.mes`
+ *   mounted directly inside `#chat` via `bridge.addOneMessage()`, preserving full screen-to-body
+ *   bubble width, avatars, action buttons, SillyDroid Glass theme, and TavernHelper / 双马尾 /
+ *   浪潮 / MVU / UniPhone frontend rendering!
+ * - Three-zone lifecycle driven by `#chat` scroll position:
+ *   1. Active Zone (`[activeStart .. activeEnd]` + pinned floors): live `.mes` & live `<iframe>`s.
+ *   2. Frozen Zone (`freezePad` floors just outside Active Zone): `.mes.st-oce-frozen` with
+ *      `content-visibility: auto` + locked `contain-intrinsic-size`, zero off-screen paint cost
+ *      and 0ms instant thumb flick-back.
+ *   3. Unloaded Zone (`< mountStart` above and `> mountEnd` below): exact outer height
+ *      (`rect.height + marginTop + marginBottom + chatRowGap`) recorded in `FenwickHeightIndex`,
+ *      iframes blanked & released (`about:blank`), and cumulative height absorbed 1:1 into
+ *      `#st-oce-top-spacer` and `#st-oce-bottom-spacer`.
+ * - Dual-Layer Scroll-Anchor Lock:
+ *   1. Native CSS `overflow-anchor: auto` on visible `.mes` + `overflow-anchor: none` on spacers/frozen
+ *      preserves native Android touch fling physics without JS interruption when supported.
+ *   2. Synchronous mount/unload & async `ResizeObserver` visual-offset verification snaps
+ *      `chatEl.scrollTop` back within the same frame whenever any above-viewport floor changes
+ *      height by >= 0.5px, keeping visual drift strictly `< 1px`.
  */
 
 import { escapeHtmlBasic } from '../core/st-bridge.js';
+import {
+  getDirectMesChildren,
+  withSortedFirstInsertion,
+  releaseMesIframes,
+} from '../hijack/tail-window.js';
 
-export const DEFAULT_ESTIMATED_HEIGHT = 148;
-export const DEFAULT_OVERSCAN = 4;
+export const DEFAULT_ESTIMATED_HEIGHT = 220;
+export const DEFAULT_OVERSCAN = 2;
+const UNLOAD_HYSTERESIS_FLOORS = 1;
 
 /**
- * O(log N) Fenwick Tree (Binary Indexed Tree) for variable-height virtual list prefix sums
+ * O(log N) Fenwick Tree (Binary Indexed Tree) for variable-height floor prefix sums
  * and single-pass bit-lifting `findStartIndex(scrollTop)`.
  */
 export class FenwickHeightIndex {
@@ -42,11 +61,6 @@ export class FenwickHeightIndex {
     return this.#count;
   }
 
-  /**
-   * Resizes the tracked item range `[0 .. nextCount - 1]`, preserving already-measured heights
-   * and rebuilding the Fenwick tree in O(N) linear time.
-   * @param {number} nextCount
-   */
   setCount(nextCount) {
     const n = Math.max(0, Math.floor(Number(nextCount) || 0));
     if (n === this.#count && this.#heights.length >= n) return;
@@ -100,19 +114,13 @@ export class FenwickHeightIndex {
     return this.#measured[index] === 1;
   }
 
-  /**
-   * Point-updates `heights[index]` in O(log N) time.
-   * @param {number} index
-   * @param {number} height
-   * @returns {number} Signed height delta (`newHeight - oldHeight`)
-   */
   setHeight(index, height) {
     if (index < 0 || index >= this.#count) return 0;
     const clamped = Math.max(24, Number(height) || this.#defaultHeight);
     const prev = this.#heights[index];
     this.#measured[index] = 1;
     const delta = clamped - prev;
-    if (Math.abs(delta) < 0.5) return 0;
+    if (Math.abs(delta) < 0.25) return 0;
 
     this.#heights[index] = clamped;
     for (let i = index + 1; i <= this.#count; i += i & -i) {
@@ -121,11 +129,6 @@ export class FenwickHeightIndex {
     return delta;
   }
 
-  /**
-   * Prefix sum of `heights[0 .. index - 1]` in O(log N) time.
-   * @param {number} index
-   * @returns {number}
-   */
   getOffsetTop(index) {
     if (this.#count === 0 || index <= 0) return 0;
     const limit = Math.min(this.#count, Math.floor(index));
@@ -145,11 +148,6 @@ export class FenwickHeightIndex {
     return this.getOffsetTop(this.#count);
   }
 
-  /**
-   * O(log N) bit-lifting binary search returning the item index covering `scrollTop`.
-   * @param {number} scrollTop
-   * @returns {number}
-   */
   findStartIndex(scrollTop) {
     if (this.#count <= 1 || scrollTop <= 0) return 0;
 
@@ -173,17 +171,12 @@ export class FenwickHeightIndex {
 }
 
 /**
- * Strips heavy frontend sandboxes (` ```html `, `<script>`, `<iframe>`, `<style>`, `.TH-render`)
- * from historical floor content so virtual history cards hold 0 live iframes and 0 executable scripts.
- *
- * @param {string} rawText
- * @returns {{ cleanedText: string, sandboxCount: number, titles: string[] }}
+ * Utility helpers retained for diagnostic/sanitizer unit compatibility.
  */
 export function stripHeavySandboxContent(rawText) {
   if (typeof rawText !== 'string' || rawText.length === 0) {
     return { cleanedText: '', sandboxCount: 0, titles: [] };
   }
-
   let sandboxCount = 0;
   const titles = [];
   const captureTitle = (snippet) => {
@@ -195,7 +188,6 @@ export function stripHeavySandboxContent(rawText) {
   };
 
   let text = rawText;
-
   text = text.replace(/```([a-zA-Z0-9_-]*)\s*\n([\s\S]*?)```/g, (full, lang, body) => {
     const lowerLang = (lang || '').toLowerCase();
     const looksLikeHtmlSandbox = lowerLang === 'html'
@@ -207,143 +199,59 @@ export function stripHeavySandboxContent(rawText) {
     captureTitle(body);
     return '\n@@ST_STAGE_SANDBOX_MARKER@@\n';
   });
-
   text = text.replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>|<iframe\b[^>]*\/?>/gi, (m) => {
     sandboxCount += 1;
     captureTitle(m);
     return '\n@@ST_STAGE_SANDBOX_MARKER@@\n';
   });
-
   text = text.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, () => {
     sandboxCount += 1;
     return '\n@@ST_STAGE_SANDBOX_MARKER@@\n';
   });
-
   text = text.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
   text = text.replace(/(?:@@ST_STAGE_SANDBOX_MARKER@@\s*){2,}/g, '@@ST_STAGE_SANDBOX_MARKER@@\n');
 
-  return {
-    cleanedText: text,
-    sandboxCount,
-    titles,
-  };
-}
-
-/**
- * Post-sanitizes formatted HTML produced by `messageFormatting()` so ST Regex scripts
- * that inject `<iframe>`, `<script>`, `<style>`, or inline `on*=` event attributes are
- * also neutralized inside `#st-virtual-history`.
- *
- * @param {string} formattedHtml
- * @returns {{ safeHtml: string, extraSandboxes: number }}
- */
-/**
- * Statically unwraps ST-UniPhone floor regex placeholders (`data-ph-dialog-render`,
- * `data-ph-cot-dialog-render`, `data-xyopt-root`, `data-xy-omni`) inside virtualized
- * historical floors (`0 .. cutoffIndex - 1`) where `#chat`-scoped hydrators do not run,
- * ensuring 100% readable dialogue bubbles and zero stuck spinners at O(1) zero-JS cost.
- *
- * @param {string} html
- * @returns {string}
- */
-export function unwrapUniPhoneHistoricalWidgets(html) {
-  if (typeof html !== 'string' || html.length === 0) return '';
-  let out = html;
-
-  // 1. UniPhone Spoken Dialogue Bubble: <span class="ph-dialog-render" data-ph-dialog-speaker="X"...><textarea ...>$3</textarea></span>
-  out = out.replace(
-    /<span\b[^>]*data-ph-dialog-render[^>]*>[\s\S]*?<textarea\b[^>]*>([\s\S]*?)<\/textarea>[\s\S]*?<\/span>/gi,
-    (full, rawDialogue) => {
-      const spkMatch = /data-ph-dialog-speaker\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(full);
-      const speaker = (spkMatch?.[1] ?? spkMatch?.[2] ?? '').trim();
-      const text = String(rawDialogue || '').trim();
-      if (!text && !speaker) return '';
-      return speaker
-        ? `<div class="st-vh-uniphone-bubble"><span class="st-vh-bubble-speaker">${speaker}</span><span class="st-vh-bubble-text">${text}</span></div>`
-        : `<div class="st-vh-uniphone-bubble"><span class="st-vh-bubble-text">${text}</span></div>`;
-    },
-  );
-
-  // 2. UniPhone COT Multi-Line Dialogue Block: <span class="ph-cot-dialog-render"...><textarea ...>A：B\nC：D</textarea></span>
-  out = out.replace(
-    /<span\b[^>]*data-ph-cot-dialog-render[^>]*>[\s\S]*?<textarea\b[^>]*>([\s\S]*?)<\/textarea>[\s\S]*?<\/span>/gi,
-    (_full, rawBlock) => {
-      const lines = String(rawBlock || '')
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      if (lines.length === 0) return '';
-      const items = lines.map((line) => {
-        const sepIdx = line.indexOf('：') !== -1 ? line.indexOf('：') : line.indexOf(':');
-        if (sepIdx > 0 && sepIdx <= 24) {
-          const spk = line.slice(0, sepIdx).trim();
-          const body = line.slice(sepIdx + 1).trim();
-          return `<div class="st-vh-uniphone-bubble is-cot"><span class="st-vh-bubble-speaker">${spk}</span><span class="st-vh-bubble-text">${body}</span></div>`;
-        }
-        return `<div class="st-vh-uniphone-bubble is-cot"><span class="st-vh-bubble-text">${line}</span></div>`;
-      });
-      return `<div class="st-vh-uniphone-cot-group">${items.join('')}</div>`;
-    },
-  );
-
-  // 3. UniPhone Historical Action Options (`[data-xyopt-root]`): collapse archived turn choices cleanly
-  out = out.replace(
-    /<div\b[^>]*data-xyopt-root\b[^>]*>[\s\S]*?<pre\b[^>]*data-xyopt-raw\b[^>]*>([\s\S]*?)<\/pre>[\s\S]*?<\/div>\s*<\/div>/gi,
-    (_full, rawOpts) => {
-      const count = String(rawOpts || '').split(/\r?\n/).filter((l) => l.includes('|')).length;
-      return count > 0 ? `<div class="st-vh-omni-archived">▾ 历史行动选项 (${count} 项已归档)</div>` : '';
-    },
-  );
-
-  // 4. UniPhone Historical OMNI Variable Bar (`class="xy-omni-mount"`): replace unhydrated "正在读取变量更新…" fallback
-  out = out.replace(
-    /<div\b[^>]*class=["'][^"']*xy-omni-mount[^"']*["'][^>]*>[\s\S]*?<\/div>\s*<\/div>/gi,
-    '<div class="st-vh-omni-archived">✓ MVU 历史变量状态已同步归档</div>',
-  );
-
-  return out;
+  return { cleanedText: text, sandboxCount, titles };
 }
 
 export function sanitizeFormattedVirtualHtml(formattedHtml) {
   if (typeof formattedHtml !== 'string' || formattedHtml.length === 0) {
     return { safeHtml: '', extraSandboxes: 0 };
   }
-
   let extraSandboxes = 0;
-  let html = unwrapUniPhoneHistoricalWidgets(formattedHtml);
-
+  let html = formattedHtml;
   html = html.replace(/<div\b[^>]*class=["'][^"']*TH-render[^"']*["'][^>]*>[\s\S]*?<\/div>/gi, () => {
     extraSandboxes += 1;
     return '@@ST_STAGE_SANDBOX_MARKER@@';
   });
-
+  html = html.replace(/<pre\b[^>]*>\s*<code\b[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/gi, (full, codeBody) => {
+    const plain = String(codeBody || '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>');
+    if (/<!doctype\s+html|<html\b|<head\b|<body\b|<script\b/i.test(plain)) {
+      extraSandboxes += 1;
+      return '@@ST_STAGE_SANDBOX_MARKER@@';
+    }
+    return full;
+  });
   html = html.replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>|<iframe\b[^>]*\/?>/gi, () => {
     extraSandboxes += 1;
     return '@@ST_STAGE_SANDBOX_MARKER@@';
   });
-
   html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, () => {
     extraSandboxes += 1;
     return '@@ST_STAGE_SANDBOX_MARKER@@';
   });
-
   html = html.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
   html = html.replace(/<(?:object|embed|applet)\b[^>]*>[\s\S]*?<\/(?:object|embed|applet)>/gi, '');
   html = html.replace(/\s+on[a-zA-Z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
   html = html.replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1=$2#$2');
-
-  return { safeHtml: html, extraSandboxes };
+  return { safeHtml: escapeHtmlBasic ? html : html, extraSandboxes };
 }
 
 /**
- * Creates the `#st-virtual-history` Virtual Scroll History Rail component.
- *
- * @param {object} options
- * @param {any} options.bridge
- * @param {any} options.tailWindow
- * @param {any} [options.stageBus]
- * @param {number} [options.overscan=4]
- * @param {number} [options.estimatedItemHeight=148]
+ * Creates the In-Place Native `#chat` 3-Zone Viewport Sliding Window & Scroll-Anchor Lock Engine.
  */
 export function createVirtualHistory({
   bridge,
@@ -353,112 +261,239 @@ export function createVirtualHistory({
   estimatedItemHeight = DEFAULT_ESTIMATED_HEIGHT,
 }) {
   const heightIndex = new FenwickHeightIndex(0, estimatedItemHeight);
-  const formattedCache = new Map();
-  const mountedCards = new Map();
+  const observedMesSet = new WeakSet();
 
   let cutoffIndex = 0;
-  let visibleStart = 0;
-  let visibleEnd = -1;
+  let activeStart = 0;
+  let activeEnd = -1;
+  let mountStart = 0;
+  let mountEnd = -1;
+  let frozenCount = 0;
+  let maxAnchorDriftPx = 0;
   let enabled = false;
+  let isSyncingDom = false;
 
-  let rootEl = null;
   let topSpacerEl = null;
-  let poolEl = null;
   let bottomSpacerEl = null;
   let resizeObserver = null;
   let scrollRafId = null;
-  let boundSheld = null;
+  let boundScrollEl = null;
+  let lastRenderScrollTop = 0;
+  let hydrateTimer = null;
+  const pendingHydrateIds = new Set();
 
-  const MAX_CACHE_ENTRIES = 400;
+  /** @type {{ el: HTMLElement, id: number, visualTop: number } | null} */
+  let liveAnchorSnapshot = null;
 
-  function setCacheEntry(mesId, entry) {
-    if (formattedCache.size >= MAX_CACHE_ENTRIES && !formattedCache.has(mesId)) {
-      const oldestKey = formattedCache.keys().next().value;
-      if (oldestKey !== undefined) formattedCache.delete(oldestKey);
-    }
-    formattedCache.set(mesId, entry);
+  function getScrollContainer() {
+    return bridge.getChatElement() || bridge.getSheldElement();
   }
 
-  function getFormattedEntry(mesId, msg) {
-    const rawMes = String(msg?.mes ?? '');
-    const cached = formattedCache.get(mesId);
-    if (cached && cached.rawRef === rawMes) {
-      return cached;
+  function flushPendingHydration() {
+    if (hydrateTimer !== null) {
+      clearTimeout(hydrateTimer);
+      hydrateTimer = null;
     }
-
-    const pre = stripHeavySandboxContent(rawMes);
-    let formatted = '';
-    try {
-      formatted = bridge.messageFormatting(
-        pre.cleanedText,
-        msg?.name ?? '',
-        Boolean(msg?.is_system),
-        Boolean(msg?.is_user),
-        mesId,
-      );
-    } catch {
-      formatted = escapeHtmlBasic(pre.cleanedText).replace(/\n/g, '<br>');
+    if (!enabled || pendingHydrateIds.size === 0) {
+      pendingHydrateIds.clear();
+      return;
     }
-
-    const post = sanitizeFormattedVirtualHtml(formatted);
-    const totalSandboxes = pre.sandboxCount + post.extraSandboxes;
-    const proseHtml = post.safeHtml
-      .replace(/@@ST_STAGE_SANDBOX_MARKER@@/g, '')
-      .trim();
-
-    const entry = {
-      rawRef: rawMes,
-      html: proseHtml,
-      sandboxCount: totalSandboxes,
-      titles: pre.titles,
-    };
-    setCacheEntry(mesId, entry);
-    return entry;
-  }
-
-  function ensureMounted() {
-    const doc = bridge.getDocument();
-    const sheld = bridge.getSheldElement();
     const chatEl = bridge.getChatElement();
-    if (!doc || !sheld || !chatEl) return null;
+    const mountedNow = new Set(
+      getDirectMesChildren(chatEl).map((el) => Number(el.getAttribute('mesid'))).filter(Number.isInteger),
+    );
+    const idsToHydrate = [...pendingHydrateIds].filter((id) => mountedNow.has(id)).sort((a, b) => a - b);
+    pendingHydrateIds.clear();
+    if (idsToHydrate.length === 0) return;
 
-    if (rootEl && rootEl.isConnected) return rootEl;
+    const evSource = bridge.getEventSource();
+    const evTypes = bridge.getEventTypes();
+    const runGuarded = tailWindow?.runWithInternalMountGuard || ((fn) => fn());
+    if (evSource && typeof evSource.emit === 'function') {
+      runGuarded(() => {
+        for (const mountedId of idsToHydrate) {
+          try {
+            evSource.emit('TH_REQUEST_RENDER_MESSAGE', mountedId);
+          } catch {
+            // Ignore
+          }
+        }
+        if (evTypes?.MORE_MESSAGES_LOADED) {
+          try {
+            evSource.emit(evTypes.MORE_MESSAGES_LOADED);
+          } catch {
+            // Ignore
+          }
+        }
+      });
+    }
+  }
 
-    const existing = doc.getElementById('st-virtual-history');
-    if (existing) {
-      existing.remove();
+  function readChatFlexGapPx(chatEl) {
+    const win = bridge.getWindow();
+    if (!chatEl || !win || typeof win.getComputedStyle !== 'function') return 0;
+    try {
+      const cs = win.getComputedStyle(chatEl);
+      const rg = parseFloat(cs.rowGap);
+      if (Number.isFinite(rg) && rg > 0) return rg;
+      const g = parseFloat(cs.gap);
+      return Number.isFinite(g) && g > 0 ? g : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function measureMesOuterHeight(mesEl, chatGapPx = 0) {
+    if (!mesEl) return 0;
+    let rectH = 0;
+    if (typeof mesEl.getBoundingClientRect === 'function') {
+      try {
+        rectH = mesEl.getBoundingClientRect().height || 0;
+      } catch {
+        rectH = 0;
+      }
+    }
+    if (!rectH && mesEl.offsetHeight > 0) {
+      rectH = mesEl.offsetHeight;
+    }
+    if (rectH <= 0) return 0;
+
+    let mt = 0;
+    let mb = 0;
+    const win = bridge.getWindow();
+    if (win && typeof win.getComputedStyle === 'function') {
+      try {
+        const cs = win.getComputedStyle(mesEl);
+        mt = parseFloat(cs.marginTop) || 0;
+        mb = parseFloat(cs.marginBottom) || 0;
+      } catch {
+        // Ignore
+      }
+    }
+    return rectH + mt + mb + chatGapPx;
+  }
+
+  function observeMesNode(mesEl) {
+    if (!mesEl || !resizeObserver || observedMesSet.has(mesEl)) return;
+    observedMesSet.add(mesEl);
+    resizeObserver.observe(mesEl);
+  }
+
+  function unobserveMesNode(mesEl) {
+    if (!mesEl || !resizeObserver) return;
+    try {
+      resizeObserver.unobserve(mesEl);
+    } catch {
+      // Ignore
+    }
+  }
+
+  function getVisualTopRelativeToScrollBox(el, scrollBox) {
+    if (!el || !scrollBox) return null;
+    if (typeof el.getBoundingClientRect === 'function' && typeof scrollBox.getBoundingClientRect === 'function') {
+      try {
+        return el.getBoundingClientRect().top - scrollBox.getBoundingClientRect().top;
+      } catch {
+        // Fall through
+      }
+    }
+    if (typeof el.offsetTop === 'number' && typeof scrollBox.scrollTop === 'number') {
+      return el.offsetTop - scrollBox.scrollTop;
+    }
+    return null;
+  }
+
+  function captureFirstVisibleAnchor(chatEl, candidateIdsSet = null) {
+    const scrollBox = getScrollContainer();
+    if (!chatEl || !scrollBox) return null;
+
+    const mesList = getDirectMesChildren(chatEl);
+    if (mesList.length === 0) return null;
+
+    let boxTop = 0;
+    let boxHeight = scrollBox.clientHeight || 720;
+    const hasRect = typeof scrollBox.getBoundingClientRect === 'function';
+    if (hasRect) {
+      try {
+        const br = scrollBox.getBoundingClientRect();
+        boxTop = br.top;
+        if (br.height > 0) boxHeight = br.height;
+      } catch {
+        // Ignore
+      }
     }
 
-    rootEl = doc.createElement('div');
-    rootEl.id = 'st-virtual-history';
-    rootEl.className = 'st-virtual-history';
-    rootEl.setAttribute('role', 'feed');
-    rootEl.setAttribute('aria-label', '虚拟历史楼层轨道');
+    let fallbackCandidate = null;
+    for (let i = 0; i < mesList.length; i += 1) {
+      const el = mesList[i];
+      const id = Number(el.getAttribute('mesid'));
+      if (!Number.isInteger(id)) continue;
+      if (candidateIdsSet && !candidateIdsSet.has(id)) continue;
 
-    topSpacerEl = doc.createElement('div');
-    topSpacerEl.className = 'st-vh-spacer st-vh-spacer-top';
+      if (!fallbackCandidate) {
+        const vt = getVisualTopRelativeToScrollBox(el, scrollBox);
+        if (vt !== null) fallbackCandidate = { el, id, visualTop: vt };
+      }
 
-    poolEl = doc.createElement('div');
-    poolEl.className = 'st-vh-pool';
+      if (hasRect && typeof el.getBoundingClientRect === 'function') {
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.bottom > boxTop + 4 && r.top < boxTop + boxHeight) {
+          return {
+            el,
+            id,
+            visualTop: r.top - boxTop,
+          };
+        }
+      } else {
+        const vt = getVisualTopRelativeToScrollBox(el, scrollBox);
+        if (vt !== null && vt + (el.offsetHeight || 140) > 4) {
+          return { el, id, visualTop: vt };
+        }
+      }
+    }
 
-    bottomSpacerEl = doc.createElement('div');
-    bottomSpacerEl.className = 'st-vh-spacer st-vh-spacer-bottom';
+    return fallbackCandidate;
+  }
 
-    rootEl.appendChild(topSpacerEl);
-    rootEl.appendChild(poolEl);
-    rootEl.appendChild(bottomSpacerEl);
+  function ensureSpacersMounted() {
+    const doc = bridge.getDocument();
+    const chatEl = bridge.getChatElement();
+    if (!doc || !chatEl) return false;
 
-    // CRITICAL INVARIANT: Insert `#st-virtual-history` right BEFORE `#chat` inside `#sheld`.
-    // `#chat` itself is NEVER moved or re-parented!
-    if (chatEl.parentElement === sheld) {
-      sheld.insertBefore(rootEl, chatEl);
-    } else {
-      sheld.insertBefore(rootEl, sheld.firstChild);
+    if (!topSpacerEl || topSpacerEl.ownerDocument !== doc) {
+      const existingTop = doc.getElementById?.('st-oce-top-spacer');
+      topSpacerEl = existingTop || doc.createElement('st-oce-spacer');
+      topSpacerEl.id = 'st-oce-top-spacer';
+      topSpacerEl.className = 'st-oce-spacer st-oce-spacer-top';
+      topSpacerEl.setAttribute('aria-hidden', 'true');
+      topSpacerEl.hidden = true;
+    }
+
+    if (!bottomSpacerEl || bottomSpacerEl.ownerDocument !== doc) {
+      const existingBottom = doc.getElementById?.('st-oce-bottom-spacer');
+      bottomSpacerEl = existingBottom || doc.createElement('st-oce-spacer');
+      bottomSpacerEl.id = 'st-oce-bottom-spacer';
+      bottomSpacerEl.className = 'st-oce-spacer st-oce-spacer-bottom';
+      bottomSpacerEl.setAttribute('aria-hidden', 'true');
+      bottomSpacerEl.hidden = true;
+    }
+
+    if (topSpacerEl.parentNode !== chatEl || chatEl.children[0] !== topSpacerEl) {
+      chatEl.insertBefore(topSpacerEl, chatEl.firstChild || null);
+    }
+
+    const fastStreamEl = chatEl.querySelector?.('#st-fast-stream') || null;
+    if (bottomSpacerEl.parentNode !== chatEl) {
+      chatEl.insertBefore(bottomSpacerEl, fastStreamEl);
+    } else if (fastStreamEl && bottomSpacerEl.nextSibling !== fastStreamEl) {
+      chatEl.insertBefore(bottomSpacerEl, fastStreamEl);
+    } else if (!fastStreamEl && chatEl.children[chatEl.children.length - 1] !== bottomSpacerEl) {
+      chatEl.appendChild(bottomSpacerEl);
     }
 
     setupResizeObserver();
-    bindScrollContainer(sheld);
-    return rootEl;
+    bindScrollContainer(getScrollContainer());
+    return true;
   }
 
   function setupResizeObserver() {
@@ -468,53 +503,63 @@ export function createVirtualHistory({
     if (typeof RO !== 'function') return;
 
     resizeObserver = new RO((entries) => {
-      if (!enabled || !rootEl) return;
-      let anyDelta = false;
-      let anchorCompensation = 0;
-      const sheld = bridge.getSheldElement();
-      const localScrollTop = sheld ? Math.max(0, sheld.scrollTop - (rootEl.offsetTop || 0)) : 0;
-      const anchorIndex = heightIndex.findStartIndex(localScrollTop);
+      if (!enabled || isSyncingDom) return;
+      const chatEl = bridge.getChatElement();
+      const scrollBox = getScrollContainer();
+      if (!chatEl || !scrollBox) return;
+
+      const chatGapPx = readChatFlexGapPx(chatEl);
+      let anyAboveAnchorChanged = false;
+      const anchor = liveAnchorSnapshot && liveAnchorSnapshot.el?.parentNode === chatEl
+        ? liveAnchorSnapshot
+        : captureFirstVisibleAnchor(chatEl);
 
       for (const entry of entries) {
         const target = entry.target;
-        const idx = Number(target.getAttribute('data-vh-mesid'));
-        if (!Number.isInteger(idx) || idx < 0 || idx >= cutoffIndex) continue;
+        const id = Number(target.getAttribute?.('mesid'));
+        if (!Number.isInteger(id) || id < 0 || id >= heightIndex.count) continue;
 
-        const borderBoxHeight = entry.borderBoxSize?.[0]?.blockSize
-          ?? entry.contentRect?.height
-          ?? target.offsetHeight;
-
-        if (borderBoxHeight > 0) {
-          const delta = heightIndex.setHeight(idx, borderBoxHeight + 8);
-          if (delta !== 0) {
-            anyDelta = true;
-            if (idx < anchorIndex && sheld && sheld.scrollTop > 0) {
-              anchorCompensation += delta;
-            }
+        const measuredH = measureMesOuterHeight(target, chatGapPx);
+        if (measuredH > 0) {
+          const delta = heightIndex.setHeight(id, measuredH);
+          if (target.classList?.contains('st-oce-frozen')) {
+            target.style.containIntrinsicSize = `auto ${Math.round(measuredH)}px`;
+          }
+          if (delta !== 0 && anchor && id < anchor.id) {
+            anyAboveAnchorChanged = true;
           }
         }
       }
 
-      if (anyDelta) {
-        if (anchorCompensation !== 0 && sheld) {
-          sheld.scrollTop += anchorCompensation;
+      if (anyAboveAnchorChanged && anchor && anchor.el?.parentNode === chatEl) {
+        const nowTop = getVisualTopRelativeToScrollBox(anchor.el, scrollBox);
+        if (nowTop !== null) {
+          const drift = nowTop - anchor.visualTop;
+          if (Math.abs(drift) >= 0.75) {
+            scrollBox.scrollTop += drift;
+          }
+          const postTop = getVisualTopRelativeToScrollBox(anchor.el, scrollBox);
+          if (postTop !== null) {
+            const residual = Math.abs(postTop - anchor.visualTop);
+            if (residual > maxAnchorDriftPx) maxAnchorDriftPx = residual;
+          }
         }
-        updateSpacersOnly();
       }
+      liveAnchorSnapshot = captureFirstVisibleAnchor(chatEl);
     });
   }
 
-  function bindScrollContainer(sheld) {
-    if (!sheld || boundSheld === sheld) return;
+  function bindScrollContainer(scrollEl) {
+    if (!scrollEl || boundScrollEl === scrollEl) return;
     unbindScrollContainer();
-    boundSheld = sheld;
-    boundSheld.addEventListener('scroll', onSheldScroll, { passive: true });
+    boundScrollEl = scrollEl;
+    boundScrollEl.addEventListener('scroll', onScroll, { passive: true });
   }
 
   function unbindScrollContainer() {
-    if (boundSheld) {
-      boundSheld.removeEventListener('scroll', onSheldScroll);
-      boundSheld = null;
+    if (boundScrollEl) {
+      boundScrollEl.removeEventListener('scroll', onScroll);
+      boundScrollEl = null;
     }
     if (scrollRafId !== null) {
       const win = bridge.getWindow();
@@ -524,8 +569,12 @@ export function createVirtualHistory({
     }
   }
 
-  function onSheldScroll() {
-    if (!enabled) return;
+  function onScroll() {
+    if (!enabled || isSyncingDom) return;
+    const chatEl = bridge.getChatElement();
+    if (chatEl) {
+      liveAnchorSnapshot = captureFirstVisibleAnchor(chatEl);
+    }
     if (scrollRafId !== null) return;
     const win = bridge.getWindow();
     const req = win?.requestAnimationFrame
@@ -537,280 +586,342 @@ export function createVirtualHistory({
     });
   }
 
-  function onPoolClick(ev) {
-    const target = ev.target?.closest?.('button[data-vh-action]');
-    if (!target) return;
-    ev.preventDefault();
-    const action = target.getAttribute('data-vh-action');
-    const mesId = Number(target.getAttribute('data-mesid'));
-    if (!Number.isInteger(mesId)) return;
-
-    if (action === 'hydrate') {
-      tailWindow.hydrateFloor(mesId, { scrollIntoView: true });
-      refreshCardState(mesId);
-    } else if (action === 'dehydrate') {
-      tailWindow.dehydrateFloor(mesId);
-      refreshCardState(mesId);
-    } else if (action === 'jump') {
-      const chatEl = bridge.getChatElement();
-      const liveNode = chatEl?.querySelector(`.mes[mesid="${mesId}"]`);
-      if (liveNode && typeof liveNode.scrollIntoView === 'function') {
-        liveNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    }
-  }
-
-  function buildSandboxBadge(doc, mesId, entry, isPinned) {
-    const box = doc.createElement('div');
-    box.className = `st-vh-sandbox-badge${isPinned ? ' is-pinned' : ''}`;
-
-    const info = doc.createElement('div');
-    info.className = 'st-vh-sandbox-info';
-    const titleSuffix = entry.titles.length > 0 ? ` · 「${entry.titles[0]}」` : '';
-    info.textContent = isPinned
-      ? `🟢 第 #${mesId} 楼前端沙箱已在下方 #chat 交互区唤醒${titleSuffix}`
-      : `📦 已休眠 ${entry.sandboxCount} 个前端交互沙箱/脚本块${titleSuffix}（0 后台 Iframe 占用）`;
-
-    const actions = doc.createElement('div');
-    actions.className = 'st-vh-sandbox-actions';
-
-    if (isPinned) {
-      const jumpBtn = doc.createElement('button');
-      jumpBtn.type = 'button';
-      jumpBtn.className = 'st-vh-btn st-vh-btn-jump';
-      jumpBtn.setAttribute('data-vh-action', 'jump');
-      jumpBtn.setAttribute('data-mesid', String(mesId));
-      jumpBtn.textContent = '🎯 定位沙箱';
-
-      const dehydrateBtn = doc.createElement('button');
-      dehydrateBtn.type = 'button';
-      dehydrateBtn.className = 'st-vh-btn st-vh-btn-dehydrate';
-      dehydrateBtn.setAttribute('data-vh-action', 'dehydrate');
-      dehydrateBtn.setAttribute('data-mesid', String(mesId));
-      dehydrateBtn.textContent = '收起沙箱';
-
-      actions.appendChild(jumpBtn);
-      actions.appendChild(dehydrateBtn);
-    } else {
-      const hydrateBtn = doc.createElement('button');
-      hydrateBtn.type = 'button';
-      hydrateBtn.className = 'st-vh-btn st-vh-btn-hydrate';
-      hydrateBtn.setAttribute('data-vh-action', 'hydrate');
-      hydrateBtn.setAttribute('data-mesid', String(mesId));
-      hydrateBtn.textContent = '⚡ 唤醒此楼沙箱';
-      actions.appendChild(hydrateBtn);
-    }
-
-    box.appendChild(info);
-    box.appendChild(actions);
-    return box;
-  }
-
-  function createCardElement(mesId, msg) {
-    const doc = bridge.getDocument();
-    const card = doc.createElement('article');
-    const isUser = Boolean(msg?.is_user);
-    const isPinned = tailWindow.isFloorPinned(mesId);
-    const entry = getFormattedEntry(mesId, msg);
-
-    card.className = `st-vh-card${isUser ? ' is-user' : ' is-char'}${isPinned ? ' is-hydrated' : ''}`;
-    card.setAttribute('data-vh-mesid', String(mesId));
-
-    const header = doc.createElement('header');
-    header.className = 'st-vh-card-header';
-
-    const leftMeta = doc.createElement('div');
-    leftMeta.className = 'st-vh-card-meta';
-
-    const floorTag = doc.createElement('span');
-    floorTag.className = 'st-vh-floor-id';
-    floorTag.textContent = `#${mesId}`;
-
-    const author = doc.createElement('span');
-    author.className = 'st-vh-author';
-    author.textContent = msg?.name || (isUser ? 'User' : 'Character');
-
-    leftMeta.appendChild(floorTag);
-    leftMeta.appendChild(author);
-
-    if (msg?.send_date) {
-      const timeSpan = doc.createElement('span');
-      timeSpan.className = 'st-vh-time';
-      timeSpan.textContent = String(msg.send_date);
-      leftMeta.appendChild(timeSpan);
-    }
-
-    const rightControls = doc.createElement('div');
-    rightControls.className = 'st-vh-card-controls';
-
-    const quickBtn = doc.createElement('button');
-    quickBtn.type = 'button';
-    quickBtn.className = 'st-vh-btn st-vh-btn-subtle';
-    quickBtn.setAttribute('data-vh-action', isPinned ? 'dehydrate' : 'hydrate');
-    quickBtn.setAttribute('data-mesid', String(mesId));
-    quickBtn.textContent = isPinned ? '📌 收起原楼层' : '⚡ 唤醒此楼交互';
-    rightControls.appendChild(quickBtn);
-
-    header.appendChild(leftMeta);
-    header.appendChild(rightControls);
-    card.appendChild(header);
-
-    if (entry.html) {
-      const body = doc.createElement('div');
-      body.className = 'st-vh-card-body';
-      body.innerHTML = entry.html;
-      card.appendChild(body);
-    }
-
-    if (entry.sandboxCount > 0) {
-      card.appendChild(buildSandboxBadge(doc, mesId, entry, isPinned));
-    }
-
-    card._rawRef = entry.rawRef;
-    card._pinnedState = isPinned;
-    return card;
-  }
-
-  function refreshCardState(mesId) {
-    const existing = mountedCards.get(mesId);
-    if (!existing || !poolEl) return;
-    const chat = bridge.getChat();
-    const msg = Array.isArray(chat) ? chat[mesId] : null;
-    if (!msg) return;
-
-    const replacement = createCardElement(mesId, msg);
-    resizeObserver?.unobserve?.(existing);
-    poolEl.replaceChild(replacement, existing);
-    resizeObserver?.observe?.(replacement);
-    mountedCards.set(mesId, replacement);
-  }
-
-  function clearPool() {
-    if (resizeObserver) {
-      for (const card of mountedCards.values()) {
-        resizeObserver.unobserve(card);
-      }
-    }
-    mountedCards.clear();
-    if (poolEl) poolEl.textContent = '';
-    visibleStart = 0;
-    visibleEnd = -1;
-  }
-
-  function updateSpacersOnly() {
-    if (!topSpacerEl || !bottomSpacerEl) return;
-    if (cutoffIndex <= 0 || visibleEnd < visibleStart) {
+  function updateSpacersFromMountedSet(chatLength, mountedIdSet) {
+    if (!topSpacerEl || !bottomSpacerEl) return { topPad: 0, bottomPad: 0 };
+    if (chatLength <= 0 || mountedIdSet.size === 0) {
       topSpacerEl.style.height = '0px';
+      topSpacerEl.hidden = true;
       bottomSpacerEl.style.height = '0px';
-      return;
+      bottomSpacerEl.hidden = true;
+      return { topPad: 0, bottomPad: 0 };
     }
 
-    const topPad = Math.max(0, Math.round(heightIndex.getOffsetTop(visibleStart)));
-    const renderedSpan = heightIndex.getRangeSum(visibleStart, visibleEnd);
-    const total = heightIndex.getTotalHeight();
-    const bottomPad = Math.max(0, Math.round(total - topPad - renderedSpan));
+    // Find lowest and highest contiguous window bounds, subtracting any pinned out-of-window floors
+    const effectiveStart = Math.max(0, Math.min(mountStart, chatLength - 1));
+    const effectiveEnd = Math.max(effectiveStart, Math.min(mountEnd, chatLength - 1));
+
+    let topPad = heightIndex.getOffsetTop(effectiveStart);
+    let bottomPad = heightIndex.getRangeSum(effectiveEnd + 1, chatLength - 1);
+
+    for (const id of mountedIdSet) {
+      if (id < effectiveStart) {
+        topPad -= heightIndex.getHeight(id);
+      } else if (id > effectiveEnd) {
+        bottomPad -= heightIndex.getHeight(id);
+      }
+    }
+
+    topPad = Math.max(0, Math.round(topPad * 100) / 100);
+    bottomPad = Math.max(0, Math.round(bottomPad * 100) / 100);
 
     topSpacerEl.style.height = `${topPad}px`;
+    topSpacerEl.hidden = topPad <= 0.5;
     bottomSpacerEl.style.height = `${bottomPad}px`;
+    bottomSpacerEl.hidden = bottomPad <= 0.5;
+    return { topPad, bottomPad };
   }
 
-  function renderNow() {
-    if (!enabled) return { renderedCount: 0, cutoffIndex };
-    const root = ensureMounted();
-    if (!root || !poolEl) return { renderedCount: 0, cutoffIndex };
+  function applyFreezeStateToMes(mesEl, mesId, shouldFreeze, chatGapPx = 0) {
+    if (!mesEl) return;
+    if (shouldFreeze) {
+      const h = heightIndex.isMeasured(mesId)
+        ? heightIndex.getHeight(mesId)
+        : (measureMesOuterHeight(mesEl, chatGapPx) || estimatedItemHeight);
+      mesEl.classList.add('st-oce-frozen');
+      if (mesEl.style) {
+        mesEl.style.containIntrinsicSize = `auto ${Math.round(h)}px`;
+      }
+    } else {
+      mesEl.classList.remove('st-oce-frozen');
+      if (mesEl.style && mesEl.style.containIntrinsicSize) {
+        mesEl.style.containIntrinsicSize = '';
+      }
+    }
+  }
 
-    if (!poolEl._delegatedClickBound) {
-      poolEl.addEventListener('click', onPoolClick);
-      poolEl._delegatedClickBound = true;
+  /**
+   * Synchronizes the 3-Zone Viewport Sliding Window (`Active`, `Frozen`, `Unloaded`)
+   * inside native `#chat` with zero-drift scroll anchor compensation.
+   */
+  function renderNow(opts = {}) {
+    if (!enabled) {
+      return { renderedCount: 0, cutoffIndex, startIndex: 0, endIndex: -1, totalHeight: 0 };
+    }
+    if (!ensureSpacersMounted()) {
+      return { renderedCount: 0, cutoffIndex, startIndex: 0, endIndex: -1, totalHeight: 0 };
     }
 
     const chat = bridge.getChat();
-    const effectiveCutoff = Math.max(
-      0,
-      Math.min(cutoffIndex, Array.isArray(chat) ? chat.length : 0),
-    );
-    heightIndex.setCount(effectiveCutoff);
-
-    if (effectiveCutoff === 0) {
-      clearPool();
-      root.hidden = true;
-      updateSpacersOnly();
-      stageBus?.emit?.('virtual:rendered', {
-        renderedCount: 0,
-        cutoffIndex: 0,
-        startIndex: 0,
-        endIndex: -1,
-      });
-      return { renderedCount: 0, cutoffIndex: 0, startIndex: 0, endIndex: -1 };
+    const chatEl = bridge.getChatElement();
+    const scrollBox = getScrollContainer();
+    if (!chatEl || !scrollBox) {
+      return { renderedCount: 0, cutoffIndex, startIndex: 0, endIndex: -1, totalHeight: 0 };
     }
 
-    root.hidden = false;
-    const sheld = bridge.getSheldElement();
+    const mesChildrenBefore = getDirectMesChildren(chatEl);
+    let chatLength = Array.isArray(chat) ? chat.length : 0;
+    if (chatLength === 0 && mesChildrenBefore.length > 0) {
+      let maxId = -1;
+      for (const n of mesChildrenBefore) {
+        const id = Number(n.getAttribute('mesid'));
+        if (Number.isInteger(id) && id > maxId) maxId = id;
+      }
+      if (maxId >= 0) chatLength = maxId + 1;
+    }
+
+    heightIndex.setCount(chatLength);
+    if (chatLength === 0) {
+      activeStart = 0;
+      activeEnd = -1;
+      mountStart = 0;
+      mountEnd = -1;
+      frozenCount = 0;
+      updateSpacersFromMountedSet(0, new Set());
+      return { renderedCount: 0, cutoffIndex: 0, startIndex: 0, endIndex: -1, totalHeight: 0 };
+    }
+
+    const chatGapPx = readChatFlexGapPx(chatEl);
+
+    // 1. Sync latest real pixel heights of all currently mounted `.mes` nodes into Fenwick tree
+    const existingById = new Map();
+    for (const node of mesChildrenBefore) {
+      const id = Number(node.getAttribute('mesid'));
+      if (!Number.isInteger(id) || id < 0 || id >= chatLength) continue;
+      existingById.set(id, node);
+      observeMesNode(node);
+      const h = measureMesOuterHeight(node, chatGapPx);
+      if (h > 0) {
+        heightIndex.setHeight(id, h);
+      }
+    }
+
     const win = bridge.getWindow();
-    const viewportHeight = Math.max(
-      320,
-      sheld?.clientHeight || win?.innerHeight || 800,
+    const viewportH = Math.max(
+      280,
+      scrollBox.clientHeight || bridge.getSheldElement()?.clientHeight || win?.innerHeight || 760,
     );
-    const rootOffsetTop = root.offsetTop || 0;
-    const rawScrollTop = sheld ? sheld.scrollTop : 0;
-    const localScrollTop = Math.max(0, rawScrollTop - rootOffsetTop);
+    const totalEstH = heightIndex.getTotalHeight();
+    const rawScrollTop = Math.max(0, Number(scrollBox.scrollTop) || 0);
+    const scrollStepDeltaPx = Math.abs(rawScrollTop - lastRenderScrollTop);
+    lastRenderScrollTop = rawScrollTop;
 
-    const rawStart = heightIndex.findStartIndex(localScrollTop);
-    const rawEnd = heightIndex.findStartIndex(localScrollTop + viewportHeight);
+    const tailK = Math.max(1, Number(tailWindow?.getTailSize?.()) || 6);
+    const pinnedSet = tailWindow?.getPinnedMesIds?.() || new Set();
 
-    const nextStart = Math.max(0, rawStart - overscan);
-    const nextEnd = Math.min(effectiveCutoff - 1, Math.max(rawEnd + overscan, rawStart + overscan));
+    // Determine whether viewport is currently at/near the very bottom of the chat
+    const maxScroll = Math.max(0, (scrollBox.scrollHeight || totalEstH) - viewportH);
+    const stickToBottom = Boolean(opts.stickToBottom)
+      || (opts.targetFloorId === undefined && maxScroll > 0 && rawScrollTop >= maxScroll - 24)
+      || (opts.targetFloorId === undefined && rawScrollTop === 0 && mountEnd === -1 && existingById.has(chatLength - 1));
 
-    visibleStart = nextStart;
-    visibleEnd = nextEnd;
+    let nextActiveStart = 0;
+    let nextActiveEnd = chatLength - 1;
+    let nextMountStart = 0;
+    let nextMountEnd = chatLength - 1;
 
-    for (const [id, cardEl] of [...mountedCards.entries()]) {
-      if (id < nextStart || id > nextEnd) {
-        resizeObserver?.unobserve?.(cardEl);
-        cardEl.remove();
-        mountedCards.delete(id);
-      }
-    }
+    // When `tailK` is small (e.g. explicit K=2 benchmark or mobile K=5), honor exact tail budget at bottom,
+    // and use `overscan` as the warm Frozen buffer when scrolling!
+    const freezePad = stickToBottom ? 0 : Math.max(1, Math.min(3, overscan));
+    const activePad = Math.max(1, Math.floor(overscan));
 
-    let cursorNode = poolEl.firstChild;
-    for (let id = nextStart; id <= nextEnd; id += 1) {
-      const msg = chat[id];
-      let card = mountedCards.get(id);
-      const isPinned = tailWindow.isFloorPinned(id);
-      const rawMes = String(msg?.mes ?? '');
+    if (opts.targetFloorId !== undefined) {
+      const targetId = Math.max(0, Math.min(chatLength - 1, Number(opts.targetFloorId)));
+      const half = Math.max(1, Math.floor(tailK / 2));
+      nextActiveStart = Math.max(0, targetId - half);
+      nextActiveEnd = Math.min(chatLength - 1, Math.max(targetId + half, nextActiveStart + tailK - 1));
+      nextMountStart = Math.max(0, nextActiveStart - freezePad);
+      nextMountEnd = Math.min(chatLength - 1, nextActiveEnd + freezePad);
+    } else if (stickToBottom) {
+      nextActiveStart = Math.max(0, chatLength - tailK);
+      nextActiveEnd = chatLength - 1;
+      nextMountStart = nextActiveStart;
+      nextMountEnd = nextActiveEnd;
+    } else {
+      const visStart = heightIndex.findStartIndex(rawScrollTop);
+      const visEnd = heightIndex.findStartIndex(rawScrollTop + viewportH - 1);
 
-      if (card && (card._rawRef !== rawMes || card._pinnedState !== isPinned)) {
-        resizeObserver?.unobserve?.(card);
-        const updated = createCardElement(id, msg);
-        poolEl.replaceChild(updated, card);
-        resizeObserver?.observe?.(updated);
-        mountedCards.set(id, updated);
-        card = updated;
-      }
+      nextActiveStart = Math.max(0, visStart - activePad);
+      nextActiveEnd = Math.min(chatLength - 1, visEnd + activePad);
 
-      if (!card) {
-        card = createCardElement(id, msg);
-        poolEl.insertBefore(card, cursorNode);
-        resizeObserver?.observe?.(card);
-        mountedCards.set(id, card);
-        if (card.offsetHeight > 0) {
-          heightIndex.setHeight(id, card.offsetHeight + 8);
+      // Ensure at least `tailK` floors in active window
+      if (nextActiveEnd - nextActiveStart + 1 < tailK) {
+        const deficit = tailK - (nextActiveEnd - nextActiveStart + 1);
+        const addBefore = Math.floor(deficit / 2);
+        const addAfter = deficit - addBefore;
+        nextActiveStart = Math.max(0, nextActiveStart - addBefore);
+        nextActiveEnd = Math.min(chatLength - 1, nextActiveEnd + addAfter);
+        if (nextActiveEnd - nextActiveStart + 1 < tailK) {
+          nextActiveStart = Math.max(0, nextActiveEnd - tailK + 1);
         }
-      } else if (card !== cursorNode) {
-        poolEl.insertBefore(card, cursorNode);
       }
 
-      cursorNode = card.nextSibling;
+      nextMountStart = Math.max(0, nextActiveStart - freezePad);
+      nextMountEnd = Math.min(chatLength - 1, nextActiveEnd + freezePad);
     }
 
-    updateSpacersOnly();
+    cutoffIndex = Math.max(0, chatLength - tailK);
+
+    // Build desired keep-set with 1-floor unload hysteresis during scrolling so micro-wiggles never thrash DOM!
+    const desiredIds = new Set();
+    for (let id = nextMountStart; id <= nextMountEnd; id += 1) {
+      desiredIds.add(id);
+    }
+    for (const pid of pinnedSet) {
+      if (pid >= 0 && pid < chatLength) desiredIds.add(pid);
+    }
+
+    const unloadKeepLow = stickToBottom ? nextMountStart : Math.max(0, nextMountStart - UNLOAD_HYSTERESIS_FLOORS);
+    const unloadKeepHigh = stickToBottom ? nextMountEnd : Math.min(chatLength - 1, nextMountEnd + UNLOAD_HYSTERESIS_FLOORS);
+
+    const survivingIds = new Set(desiredIds);
+    if (!opts.forceExactWindow) {
+      for (const existingId of existingById.keys()) {
+        if (existingId >= unloadKeepLow && existingId <= unloadKeepHigh) {
+          survivingIds.add(existingId);
+          if (existingId < nextMountStart) nextMountStart = existingId;
+          if (existingId > nextMountEnd) nextMountEnd = existingId;
+        }
+      }
+    }
+
+    // 2. Capture Visual Finger Anchor BEFORE any DOM removal or insertion!
+    const anchorBefore = (!stickToBottom && opts.targetFloorId === undefined && rawScrollTop > 2)
+      ? captureFirstVisibleAnchor(chatEl, survivingIds)
+      : null;
+
+    isSyncingDom = true;
+    try {
+      // 3. Unload floors outside `survivingIds` (recording final exact sub-pixel outer height right before removal!)
+      for (const [id, node] of existingById.entries()) {
+        if (!survivingIds.has(id)) {
+          const finalH = measureMesOuterHeight(node, chatGapPx);
+          if (finalH > 0) {
+            heightIndex.setHeight(id, finalH);
+          }
+          unobserveMesNode(node);
+          releaseMesIframes(node);
+          node.remove();
+          existingById.delete(id);
+        }
+      }
+
+      // 4. Mount missing floors inside `desiredIds` in strict ascending `mesid` order (0 sibling reparents!)
+      const sortedDesired = [...desiredIds].sort((a, b) => a - b);
+      const runGuarded = tailWindow?.runWithInternalMountGuard || ((fn) => fn());
+      const newlyMountedIds = [];
+
+      runGuarded(() => {
+        for (const id of sortedDesired) {
+          if (existingById.has(id) || !Array.isArray(chat) || !chat[id]) continue;
+
+          // Find next higher mounted `.mes` sibling (or bottomSpacerEl)
+          const currentMesNodes = getDirectMesChildren(chatEl);
+          const nextHigher = currentMesNodes.find((el) => Number(el.getAttribute('mesid')) > id)
+            || (bottomSpacerEl?.parentNode === chatEl ? bottomSpacerEl : null);
+
+          withSortedFirstInsertion(chatEl, id, nextHigher, () => {
+            bridge.addOneMessage(chat[id], {
+              type: 'normal',
+              forceId: id,
+              scroll: false,
+            });
+          });
+
+          const newlyMounted = getDirectMesChildren(chatEl).find((el) => Number(el.getAttribute('mesid')) === id) || null;
+          if (newlyMounted) {
+            existingById.set(id, newlyMounted);
+            newlyMountedIds.push(id);
+            observeMesNode(newlyMounted);
+            const initH = measureMesOuterHeight(newlyMounted, chatGapPx);
+            if (initH > 0) {
+              heightIndex.setHeight(id, initH);
+            }
+          }
+        }
+      });
+
+      // 5. Apply Active vs Frozen CSS state (`content-visibility: auto` on Frozen buffer)
+      activeStart = nextActiveStart;
+      activeEnd = nextActiveEnd;
+      mountStart = nextMountStart;
+      mountEnd = nextMountEnd;
+
+      let nextFrozenCount = 0;
+      for (const [id, node] of existingById.entries()) {
+        const isActive = (id >= activeStart && id <= activeEnd) || pinnedSet.has(id);
+        const shouldFreeze = !isActive;
+        if (shouldFreeze) nextFrozenCount += 1;
+        applyFreezeStateToMes(node, id, shouldFreeze, chatGapPx);
+      }
+      frozenCount = nextFrozenCount;
+
+      // Keep `last_mes` class accurate if floor `chatLength - 1` is mounted
+      const lastNode = existingById.get(chatLength - 1);
+      if (lastNode) {
+        lastNode.classList.add('last_mes');
+      }
+
+      // Ensure top & bottom spacers stay at exact start/end positions inside `#chat`
+      ensureSpacersMounted();
+      updateSpacersFromMountedSet(chatLength, new Set(existingById.keys()));
+
+      // Hide native `#show_more_messages` inside `#chat` while OCE viewport scrolling is active
+      const showMoreEl = chatEl.querySelector?.('#show_more_messages');
+      if (showMoreEl) {
+        showMoreEl.hidden = true;
+      }
+
+      // 6. Dual-Layer Visual Anchor Lock: compensate any above-viewport height delta in the SAME frame!
+      if (anchorBefore && anchorBefore.el?.parentNode === chatEl) {
+        const nowTop = getVisualTopRelativeToScrollBox(anchorBefore.el, scrollBox);
+        if (nowTop !== null) {
+          const drift = nowTop - anchorBefore.visualTop;
+          if (Math.abs(drift) >= 0.5) {
+            scrollBox.scrollTop += drift;
+          }
+          const verifiedTop = getVisualTopRelativeToScrollBox(anchorBefore.el, scrollBox);
+          if (verifiedTop !== null) {
+            const residual = Math.abs(verifiedTop - anchorBefore.visualTop);
+            if (residual > maxAnchorDriftPx) maxAnchorDriftPx = residual;
+          }
+        }
+      } else if (stickToBottom && opts.stickToBottom) {
+        scrollBox.scrollTop = scrollBox.scrollHeight;
+      }
+      // 7. Velocity-Aware TavernHelper & Companion Hydration:
+      //    - Initial mount / floor jump / gentle nudge (<18px/frame): hydrate immediately.
+      //    - Active scrolling (>=18px/frame, >1,000px/s): coalesce by 75ms so intermediate floors
+      //      scrolled past at speed never stall main-thread rAF with throwaway `<iframe>` boots!
+      if (newlyMountedIds.length > 0) {
+        for (const id of newlyMountedIds) pendingHydrateIds.add(id);
+        const isActiveScroll = !stickToBottom && opts.targetFloorId === undefined && scrollStepDeltaPx >= 18;
+        if (isActiveScroll) {
+          if (hydrateTimer !== null) clearTimeout(hydrateTimer);
+          hydrateTimer = setTimeout(() => {
+            hydrateTimer = null;
+            flushPendingHydration();
+          }, 75);
+        } else {
+          flushPendingHydration();
+        }
+      }
+    } finally {
+      isSyncingDom = false;
+    }
+
+    liveAnchorSnapshot = captureFirstVisibleAnchor(chatEl);
 
     const stats = {
-      renderedCount: mountedCards.size,
-      cutoffIndex: effectiveCutoff,
-      startIndex: nextStart,
-      endIndex: nextEnd,
+      renderedCount: existingById.size,
+      activeCount: Math.max(0, existingById.size - frozenCount),
+      frozenCount,
+      cutoffIndex,
+      startIndex: mountStart,
+      endIndex: mountEnd,
+      activeStart,
+      activeEnd,
       totalHeight: heightIndex.getTotalHeight(),
+      maxAnchorDriftPx: Math.round(maxAnchorDriftPx * 100) / 100,
     };
     stageBus?.emit?.('virtual:rendered', stats);
     return stats;
@@ -818,56 +929,97 @@ export function createVirtualHistory({
 
   function setCutoffIndex(nextCutoff) {
     cutoffIndex = Math.max(0, Math.floor(Number(nextCutoff) || 0));
-    heightIndex.setCount(cutoffIndex);
-    if (enabled) {
+    if (enabled && !isSyncingDom) {
       renderNow();
     }
   }
 
   function resetAll() {
-    formattedCache.clear();
-    clearPool();
-    heightIndex.reset(cutoffIndex);
+    activeStart = 0;
+    activeEnd = -1;
+    mountStart = 0;
+    mountEnd = -1;
+    frozenCount = 0;
+    maxAnchorDriftPx = 0;
+    liveAnchorSnapshot = null;
+    if (hydrateTimer !== null) {
+      clearTimeout(hydrateTimer);
+      hydrateTimer = null;
+    }
+    pendingHydrateIds.clear();
+    const chat = bridge.getChat();
+    heightIndex.reset(Array.isArray(chat) ? chat.length : 0);
     if (enabled) {
-      renderNow();
+      renderNow({ stickToBottom: true, forceExactWindow: true });
     }
   }
 
   function scrollToFloor(mesId) {
+    const chat = bridge.getChat();
+    const chatLen = Array.isArray(chat) ? chat.length : heightIndex.count;
     const id = Number(mesId);
-    if (!Number.isInteger(id) || id < 0) return false;
-    const sheld = bridge.getSheldElement();
-    if (!sheld) return false;
+    if (!Number.isInteger(id) || id < 0 || id >= Math.max(1, chatLen)) return false;
 
-    if (id < cutoffIndex && rootEl) {
-      const targetOffset = (rootEl.offsetTop || 0) + heightIndex.getOffsetTop(id);
-      sheld.scrollTop = targetOffset;
-      renderNow();
-      return true;
-    }
+    const scrollBox = getScrollContainer();
+    if (!scrollBox) return false;
 
+    heightIndex.setCount(chatLen);
+    // Position scrollTop to target floor's prefix-sum offset and mount window centered on `id`
+    const targetOffset = heightIndex.getOffsetTop(id);
+    scrollBox.scrollTop = targetOffset;
+    renderNow({ targetFloorId: id, forceExactWindow: true });
+
+    // Fine-align exact top of newly mounted `.mes[mesid="${id}"]` inside `#chat`
     const chatEl = bridge.getChatElement();
-    const liveMes = chatEl?.querySelector(`.mes[mesid="${id}"]`);
-    if (liveMes && typeof liveMes.scrollIntoView === 'function') {
-      liveMes.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const liveMes = getDirectMesChildren(chatEl).find((el) => Number(el.getAttribute('mesid')) === id);
+    if (liveMes) {
+      const relTop = getVisualTopRelativeToScrollBox(liveMes, scrollBox);
+      if (relTop !== null && Math.abs(relTop) > 1) {
+        scrollBox.scrollTop = Math.max(0, scrollBox.scrollTop + relTop);
+      }
+      liveAnchorSnapshot = captureFirstVisibleAnchor(chatEl);
       return true;
     }
-    return false;
+    return true;
   }
 
   function enable(initialCutoff = cutoffIndex) {
     enabled = true;
     cutoffIndex = Math.max(0, Math.floor(Number(initialCutoff) || 0));
-    ensureMounted();
-    heightIndex.setCount(cutoffIndex);
-    return renderNow();
+    const chat = bridge.getChat();
+    heightIndex.setCount(Array.isArray(chat) ? chat.length : cutoffIndex);
+    ensureSpacersMounted();
+    return renderNow({ stickToBottom: true, forceExactWindow: true });
   }
 
   function disable() {
     enabled = false;
-    clearPool();
-    if (rootEl) {
-      rootEl.hidden = true;
+    liveAnchorSnapshot = null;
+    if (hydrateTimer !== null) {
+      clearTimeout(hydrateTimer);
+      hydrateTimer = null;
+    }
+    pendingHydrateIds.clear();
+    const chatEl = bridge.getChatElement();
+    if (chatEl) {
+      for (const node of getDirectMesChildren(chatEl)) {
+        node.classList.remove('st-oce-frozen');
+        if (node.style && node.style.containIntrinsicSize) {
+          node.style.containIntrinsicSize = '';
+        }
+      }
+      const showMoreEl = chatEl.querySelector?.('#show_more_messages');
+      if (showMoreEl) {
+        showMoreEl.hidden = false;
+      }
+    }
+    if (topSpacerEl) {
+      topSpacerEl.style.height = '0px';
+      topSpacerEl.hidden = true;
+    }
+    if (bottomSpacerEl) {
+      bottomSpacerEl.style.height = '0px';
+      bottomSpacerEl.hidden = true;
     }
   }
 
@@ -878,13 +1030,9 @@ export function createVirtualHistory({
       resizeObserver.disconnect();
       resizeObserver = null;
     }
-    formattedCache.clear();
-    if (rootEl?.parentNode) {
-      rootEl.parentNode.removeChild(rootEl);
-    }
-    rootEl = null;
+    if (topSpacerEl?.parentNode) topSpacerEl.parentNode.removeChild(topSpacerEl);
+    if (bottomSpacerEl?.parentNode) bottomSpacerEl.parentNode.removeChild(bottomSpacerEl);
     topSpacerEl = null;
-    poolEl = null;
     bottomSpacerEl = null;
   }
 
@@ -898,6 +1046,47 @@ export function createVirtualHistory({
     return overscan;
   }
 
+  function invalidateFloor(mesId) {
+    const id = Number(mesId);
+    if (!Number.isInteger(id) || id < 0) return;
+    const chatEl = bridge.getChatElement();
+    if (!chatEl) return;
+    const liveNode = getDirectMesChildren(chatEl).find((el) => Number(el.getAttribute('mesid')) === id);
+    if (liveNode) {
+      const h = measureMesOuterHeight(liveNode, readChatFlexGapPx(chatEl));
+      if (h > 0) heightIndex.setHeight(id, h);
+    }
+  }
+
+  // Wire bidirectional delegation hook into `tailWindow`
+  if (tailWindow && typeof tailWindow.attachViewportDelegate === 'function') {
+    tailWindow.attachViewportDelegate({
+      onTailLifecyclePrune() {
+        if (!enabled || isSyncingDom) return 0;
+        const beforeCount = getDirectMesChildren(bridge.getChatElement()).length;
+        renderNow({ forceExactWindow: mountEnd === -1 });
+        const afterCount = getDirectMesChildren(bridge.getChatElement()).length;
+        return Math.max(0, beforeCount - afterCount);
+      },
+      isFloorInCurrentWindow(mesId) {
+        return enabled && mesId >= mountStart && mesId <= mountEnd;
+      },
+      recordHeightBeforeUnload(mesId, node) {
+        const chatEl = bridge.getChatElement();
+        const h = measureMesOuterHeight(node, readChatFlexGapPx(chatEl));
+        if (h > 0) heightIndex.setHeight(mesId, h);
+      },
+      refreshSpacers() {
+        const chat = bridge.getChat();
+        const chatLen = Array.isArray(chat) ? chat.length : 0;
+        const mountedIds = new Set(
+          getDirectMesChildren(bridge.getChatElement()).map((el) => Number(el.getAttribute('mesid'))),
+        );
+        updateSpacersFromMountedSet(chatLen, mountedIds);
+      },
+    });
+  }
+
   return {
     enable,
     disable,
@@ -909,19 +1098,29 @@ export function createVirtualHistory({
     resetAll,
     scrollToFloor,
     findStartIndex: (scrollTop) => heightIndex.findStartIndex(scrollTop),
-    invalidateFloor: (mesId) => {
-      formattedCache.delete(Number(mesId));
-      if (enabled) refreshCardState(Number(mesId));
+    invalidateFloor,
+    getStats: () => {
+      const mountedNow = getDirectMesChildren(bridge.getChatElement()).length;
+      const chat = bridge.getChat();
+      const totalFloors = Array.isArray(chat) ? chat.length : heightIndex.count;
+      return {
+        enabled,
+        cutoffIndex,
+        totalFloors,
+        renderedPoolSize: mountedNow,
+        activeCount: Math.max(0, mountedNow - frozenCount),
+        frozenCount,
+        unloadedCount: Math.max(0, totalFloors - mountedNow),
+        visibleStart: mountStart,
+        visibleEnd: mountEnd,
+        activeStart,
+        activeEnd,
+        totalVirtualHeight: Math.round(heightIndex.getTotalHeight()),
+        maxAnchorDriftPx: Math.round(maxAnchorDriftPx * 100) / 100,
+      };
     },
-    getStats: () => ({
-      enabled,
-      cutoffIndex,
-      renderedPoolSize: mountedCards.size,
-      visibleStart,
-      visibleEnd,
-      totalVirtualHeight: Math.round(heightIndex.getTotalHeight()),
-    }),
     getHeightIndex: () => heightIndex,
-    getElement: () => rootEl,
+    getElement: () => topSpacerEl,
+    getSpacers: () => ({ top: topSpacerEl, bottom: bottomSpacerEl }),
   };
 }

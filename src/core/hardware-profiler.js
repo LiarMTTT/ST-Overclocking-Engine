@@ -16,14 +16,14 @@ export const PERFORMANCE_TIERS = Object.freeze({
     shortBadge: '🚀 旗舰120Hz',
     fpsCap: 120,
     streamHz: 60,
-    tailSize: 4,
-    overscan: 6,
+    tailSize: 8,
+    overscan: 3,
     dprCap: 2.0,
-    canvasEnabled: true,
+    canvasEnabled: false,
     ambientAnimated: false,
-    backdropPolicy: 'strip',
+    backdropPolicy: 'keep',
     reduceMotion: false,
-    description: '适合桌面独显与 Apple M Pro/Max：高刷 120Hz、活跃尾窗 K=4、预载 6 层、2x 高清画布。',
+    description: '适合桌面独显与 Apple M Pro/Max：120Hz 满帧、视口活跃窗口 8 层 + 上下 3 层冻结缓冲，完整保留原版毛玻璃。',
   }),
   high: Object.freeze({
     id: 'high',
@@ -31,14 +31,14 @@ export const PERFORMANCE_TIERS = Object.freeze({
     shortBadge: '⚡ 均衡60Hz',
     fpsCap: 60,
     streamHz: 60,
-    tailSize: 2,
-    overscan: 4,
+    tailSize: 6,
+    overscan: 2,
     dprCap: 1.75,
-    canvasEnabled: true,
+    canvasEnabled: false,
     ambientAnimated: false,
-    backdropPolicy: 'strip',
+    backdropPolicy: 'keep',
     reduceMotion: false,
-    description: '适合主流 PC 独显/强核显与骁龙 8 Gen 3 / 8 Elite / 天玑 9300+ / M系 iPad：满帧 60Hz、尾窗 K=2。',
+    description: '适合主流 PC 独显/核显与骁龙 8 Gen 3 / 8 Elite / 天玑 9300+ / M系 iPad：满帧 60Hz、视口活跃 6 层 + 冻结缓冲。',
   }),
   mobile: Object.freeze({
     id: 'mobile',
@@ -46,14 +46,14 @@ export const PERFORMANCE_TIERS = Object.freeze({
     shortBadge: '📱 移动45Hz',
     fpsCap: 45,
     streamHz: 30,
-    tailSize: 2,
-    overscan: 3,
+    tailSize: 5,
+    overscan: 2,
     dprCap: 1.5,
-    canvasEnabled: true,
+    canvasEnabled: false,
     ambientAnimated: false,
-    backdropPolicy: 'strip',
+    backdropPolicy: 'keep',
     reduceMotion: false,
-    description: '适合主流手机与平板（骁龙 8 Gen 1~2 / 870 / 7+、天玑 8xxx、iPhone）：流式 30Hz 控温防掉帧，DPR 限 1.5 省显存。',
+    description: '适合主流手机/平板与 SillyDroid 同机宿主：流式 30Hz 控温、视口动态挂载 5 层 + 冻结卸载，完整保留原版输入框毛玻璃与满屏气泡。',
   }),
   eco: Object.freeze({
     id: 'eco',
@@ -61,14 +61,14 @@ export const PERFORMANCE_TIERS = Object.freeze({
     shortBadge: '🔋 省电30Hz',
     fpsCap: 30,
     streamHz: 20,
-    tailSize: 1,
-    overscan: 2,
+    tailSize: 4,
+    overscan: 1,
     dprCap: 1.0,
     canvasEnabled: false,
     ambientAnimated: false,
-    backdropPolicy: 'strip',
+    backdropPolicy: 'keep',
     reduceMotion: true,
-    description: '适合轻薄办公核显本（Intel UHD）与中低端手机：30Hz 上限、流式 20Hz、尾窗 K=1、休眠背景画布与过渡动画。',
+    description: '适合轻薄办公核显本与省电态手机：30Hz 上限、流式 20Hz、视口精简窗口 4 层，降低发热延长续航。',
   }),
   potato: Object.freeze({
     id: 'potato',
@@ -76,14 +76,14 @@ export const PERFORMANCE_TIERS = Object.freeze({
     shortBadge: '🧊 极限15Hz',
     fpsCap: 15,
     streamHz: 12,
-    tailSize: 1,
+    tailSize: 3,
     overscan: 1,
     dprCap: 1.0,
     canvasEnabled: false,
     ambientAnimated: false,
     backdropPolicy: 'strip',
     reduceMotion: true,
-    description: '适合无显卡软渲染云桌面、老旧手机或 Termux 同机跑酒馆（≤4GB 内存）：极简 DOM 池与最低 CPU 唤醒频率。',
+    description: '适合无显卡软渲染云桌面或 ≤4GB 内存旧手机：最低重绘频率、视口仅驻留 3 层并关闭毛玻璃合成。',
   }),
   custom: Object.freeze({
     id: 'custom',
@@ -91,14 +91,14 @@ export const PERFORMANCE_TIERS = Object.freeze({
     shortBadge: '🎛️ 自定义',
     fpsCap: 60,
     streamHz: 60,
-    tailSize: 2,
-    overscan: 4,
+    tailSize: 6,
+    overscan: 2,
     dprCap: 1.75,
-    canvasEnabled: true,
+    canvasEnabled: false,
     ambientAnimated: false,
-    backdropPolicy: 'strip',
+    backdropPolicy: 'keep',
     reduceMotion: false,
-    description: '按下方滑块与开关手动自由定制每一项帧率、流式频率与内存花销参数。',
+    description: '按下方滑块与开关手动自由定制视口驻留层数、冻结缓冲、流式频率与毛玻璃策略。',
   }),
 });
 
@@ -143,17 +143,17 @@ export function clampPerfConfig(raw = {}) {
   const streamHz = Number.isFinite(hzRaw) ? Math.min(60, Math.max(10, Math.round(hzRaw))) : 60;
 
   const tailRaw = Number(raw.tailSize);
-  const tailSize = Number.isFinite(tailRaw) ? Math.min(6, Math.max(1, Math.round(tailRaw))) : 2;
+  const tailSize = Number.isFinite(tailRaw) ? Math.min(20, Math.max(1, Math.round(tailRaw))) : 6;
 
   const overRaw = Number(raw.overscan);
-  const overscan = Number.isFinite(overRaw) ? Math.min(10, Math.max(1, Math.round(overRaw))) : 4;
+  const overscan = Number.isFinite(overRaw) ? Math.min(10, Math.max(1, Math.round(overRaw))) : 2;
 
   const dprRaw = Number(raw.dprCap);
   const dprCap = Number.isFinite(dprRaw)
     ? Math.round(Math.min(2.0, Math.max(1.0, dprRaw)) * 100) / 100
     : 1.75;
 
-  const backdropPolicy = raw.backdropPolicy === 'keep' ? 'keep' : 'strip';
+  const backdropPolicy = raw.backdropPolicy === 'strip' ? 'strip' : 'keep';
 
   return {
     fpsCap,
@@ -161,7 +161,7 @@ export function clampPerfConfig(raw = {}) {
     tailSize,
     overscan,
     dprCap,
-    canvasEnabled: raw.canvasEnabled !== false,
+    canvasEnabled: Boolean(raw.canvasEnabled),
     ambientAnimated: Boolean(raw.ambientAnimated),
     backdropPolicy,
     reduceMotion: Boolean(raw.reduceMotion),

@@ -1,36 +1,19 @@
 /**
  * @file src/stage/hud-layer.js
- * Layer-2 Persistent Stage HUD (`#st-stage-hud`):
- * - Real-time performance telemetry pill (`DOM .mes`, `Virtual Pool`, `Skipped Reflows`, `FPS`)
- * - Layout mode switch (`标准宽屏` / `沉浸剧场` / `GAL 底部对话框` + GAL backlog toggle)
- * - Active Tail Window `K` (`1..6`) selector & Ambient Stage FX toggle
- * - `[⚙️ 原生配置抽屉]` toggle button
- * - 1-click `切回原版 / 舞台模式` toggle + global `Alt+S` hotkey
+ * ST-Overclocking Engine v0.5.0 — Non-Intrusive Quick Overclock Switch Capsule (`#st-stage-hud`):
+ * - Positioned BELOW SillyTavern's native `#top-settings-holder` (`top: calc(var(--topBarBlockSize, 48px) + 6px)`),
+ *   with `z-index: 9500`, so it is NEVER covered by the top bar and NEVER blocks the 9 core ST tabs.
+ * - Defaults to ultra-compact mini-pill mode (`[⚡ 超频 ON] [⚙] [▸]`) so chat bubbles keep 100% full screen ratio.
+ * - Can also be completely hidden from Settings if the user prefers toggling strictly inside `📦 扩展`.
  */
 
 export const LAYOUT_MODES = Object.freeze([
-  { id: 'standard', label: '标准宽屏' },
-  { id: 'theater', label: '沉浸剧场' },
-  { id: 'gal', label: 'GAL 底部对话框' },
+  { id: 'native', label: '🏠 原生酒馆 UI (默认满屏)' },
+  { id: 'standard', label: '🖥️ 宽屏舞台视口' },
+  { id: 'theater', label: '🎬 沉浸剧场' },
+  { id: 'gal', label: '🎮 GAL 底部对话框' },
 ]);
 
-/**
- * Creates the Layer-2 `#st-stage-hud` controller.
- *
- * @param {object} options
- * @param {any} options.bridge
- * @param {any} options.stageBus
- * @param {() => boolean} options.isStageEnabled
- * @param {(next?: boolean) => boolean} options.onToggleStageMode
- * @param {() => string} options.getLayoutMode
- * @param {(mode: string) => void} options.onSelectLayoutMode
- * @param {() => boolean} options.onToggleDrawer
- * @param {() => number} options.getTailSize
- * @param {(k: number) => void} options.onChangeTailSize
- * @param {() => boolean} options.isAmbientAnimated
- * @param {(active: boolean) => void} options.onToggleAmbient
- * @param {() => { domMesCount: number, virtualPoolSize: number, virtualTotalCount: number, skippedReflows: number, coalescedChunks: number, fps: number, ambient: boolean, drawerOpen: boolean }} options.getTelemetrySnapshot
- */
 export function createHudLayer({
   bridge,
   stageBus,
@@ -48,6 +31,7 @@ export function createHudLayer({
   getPerfBadgeLabel,
   onOpenPerfSettings,
   isKeepNativeTopBar,
+  isHudPillVisible,
   onOpenDiagnostics,
   getTelemetrySnapshot,
 }) {
@@ -61,10 +45,12 @@ export function createHudLayer({
   let diagBtnEl = null;
   let ambientBtnEl = null;
   let galBacklogBtnEl = null;
+  let quickGearBtnEl = null;
   let toggleModeBtnEl = null;
   let collapseBtnEl = null;
 
-  let collapsed = false;
+  // Default to compact mini-pill so chat bubbles & screen-to-body ratio are 100% unobstructed!
+  let collapsed = true;
   let galBacklogOpen = false;
   let pollTimer = null;
   let keydownBound = false;
@@ -80,10 +66,10 @@ export function createHudLayer({
 
     rootEl = doc.createElement('aside');
     rootEl.id = 'st-stage-hud';
-    rootEl.className = 'st-stage-hud';
-    rootEl.setAttribute('aria-label', 'ST-Overclocking Engine 酒馆超频引擎控制台');
+    rootEl.className = 'st-stage-hud is-collapsed';
+    rootEl.setAttribute('aria-label', 'ST-Overclocking Engine 酒馆超频引擎快捷开关');
 
-    // 1. Telemetry Pill Group
+    // 1. Expandable Telemetry Pill Group
     const telemetryBar = doc.createElement('div');
     telemetryBar.className = 'st-hud-telemetry';
 
@@ -104,20 +90,18 @@ export function createHudLayer({
 
     telemetryEls = {
       bar: telemetryBar,
-      domMes: makeMetric('DOM .mes', '0'),
-      virtualPool: makeMetric('Virtual Pool', '0/0'),
-      skippedReflows: makeMetric('Skipped Reflows', '0'),
-      fps: makeMetric('FPS', 'IDLE'),
+      domMes: makeMetric('视口挂载', '0/0'),
+      frozenMes: makeMetric('冻结缓冲', '0'),
+      skippedReflows: makeMetric('省重排', '0'),
     };
 
-    // 2. Controls Group
+    // 2. Expandable Advanced Controls Group
     const controlsBar = doc.createElement('div');
     controlsBar.className = 'st-hud-controls';
 
-    // Layout mode selector (`标准宽屏` / `沉浸剧场` / `GAL 底部对话框`)
     layoutSelectEl = doc.createElement('select');
     layoutSelectEl.className = 'st-hud-select';
-    layoutSelectEl.title = '切换舞台视口布局';
+    layoutSelectEl.title = '切换界面布局（默认 100% 保持原版酒馆 UI）';
     for (const mode of LAYOUT_MODES) {
       const opt = doc.createElement('option');
       opt.value = mode.id;
@@ -133,7 +117,6 @@ export function createHudLayer({
       syncUi();
     });
 
-    // GAL backlog quick toggle (visible in GAL mode)
     galBacklogBtnEl = doc.createElement('button');
     galBacklogBtnEl.type = 'button';
     galBacklogBtnEl.className = 'st-hud-btn st-hud-btn-backlog';
@@ -143,14 +126,13 @@ export function createHudLayer({
       setGalBacklogOpen(!galBacklogOpen);
     });
 
-    // Tail window size K = 1..6 selector
     tailSelectEl = doc.createElement('select');
     tailSelectEl.className = 'st-hud-select st-hud-select-compact';
-    tailSelectEl.title = '活跃交互尾窗楼层数 K (保留在原生 #chat 中的最新楼层数)';
-    for (let k = 1; k <= 6; k += 1) {
+    tailSelectEl.title = '屏幕视口活跃渲染楼层数';
+    for (const k of [2, 3, 4, 5, 6, 8, 10, 12, 16, 20]) {
       const opt = doc.createElement('option');
       opt.value = String(k);
-      opt.textContent = `尾窗 K=${k}`;
+      opt.textContent = `视口 ${k} 层`;
       tailSelectEl.appendChild(opt);
     }
     tailSelectEl.addEventListener('change', () => {
@@ -158,76 +140,52 @@ export function createHudLayer({
       syncUi();
     });
 
-    // Ambient Canvas 60fps / 0% Idle GPU toggle
-    ambientBtnEl = doc.createElement('button');
-    ambientBtnEl.type = 'button';
-    ambientBtnEl.className = 'st-hud-btn';
-    ambientBtnEl.title = '切换底层 Canvas 动态粒子/零功耗静态合成';
-    ambientBtnEl.addEventListener('click', () => {
-      onToggleAmbient?.(!isAmbientAnimated());
-      syncUi();
-    });
-
-    // Hardware Chip & Performance Tier Settings Modal trigger
     perfBtnEl = doc.createElement('button');
     perfBtnEl.type = 'button';
     perfBtnEl.className = 'st-hud-btn st-hud-btn-perf';
-    perfBtnEl.title = '打开设备芯片自动定档与帧率/开销细调面板';
-    perfBtnEl.textContent = '⚡ 均衡60Hz';
+    perfBtnEl.title = '打开芯片自动定档与帧率/窗口细调面板';
+    perfBtnEl.textContent = '⚡ 性能挡位';
     perfBtnEl.addEventListener('click', () => {
       onOpenPerfSettings?.();
       syncUi();
     });
 
-    // 1-Click SillyTavern Theme & Beautification Compatibility toggle
     themeBtnEl = doc.createElement('button');
     themeBtnEl.type = 'button';
     themeBtnEl.className = 'st-hud-btn st-hud-btn-theme';
-    themeBtnEl.title = '兼容酒馆主题美化（保留 #bg 背景图、第三方 CSS 皮肤与 --SmartTheme 配色）';
-    themeBtnEl.textContent = '🎨 美化兼容';
+    themeBtnEl.title = '酒馆主题与背景美化兼容';
+    themeBtnEl.textContent = '🎨 原生美化';
     themeBtnEl.addEventListener('click', () => {
       onToggleThemeCompat?.();
       syncUi();
     });
 
-    // LAN Wi-Fi Diagnostics & Sanitized Bug Bundle Modal button
+    ambientBtnEl = doc.createElement('button');
+    ambientBtnEl.type = 'button';
+    ambientBtnEl.className = 'st-hud-btn';
+    ambientBtnEl.title = '底层动态粒子开关（仅宽屏/剧场模式使用）';
+    ambientBtnEl.hidden = true;
+    ambientBtnEl.addEventListener('click', () => {
+      onToggleAmbient?.(!isAmbientAnimated());
+      syncUi();
+    });
+
     diagBtnEl = doc.createElement('button');
     diagBtnEl.type = 'button';
     diagBtnEl.className = 'st-hud-btn st-hud-btn-diag';
-    diagBtnEl.textContent = '📡 远程日志';
-    diagBtnEl.title = '开启同一 Wi-Fi 局域网 PC 实时排障台 / 一键导出脱敏诊断包';
+    diagBtnEl.textContent = '📡 日志';
+    diagBtnEl.title = '开启同 Wi-Fi 局域网实时排障台 / 导出脱敏诊断包';
     diagBtnEl.addEventListener('click', () => {
       onOpenDiagnostics?.();
     });
 
-    // Native ST Settings Drawer toggle
     drawerBtnEl = doc.createElement('button');
     drawerBtnEl.type = 'button';
     drawerBtnEl.className = 'st-hud-btn st-hud-btn-drawer';
-    drawerBtnEl.textContent = '⚙️ 原生配置抽屉';
+    drawerBtnEl.textContent = '⚙️ 抽屉';
+    drawerBtnEl.hidden = true;
     drawerBtnEl.addEventListener('click', () => {
       onToggleDrawer?.();
-      syncUi();
-    });
-
-    // Collapse / Expand HUD pill button
-    collapseBtnEl = doc.createElement('button');
-    collapseBtnEl.type = 'button';
-    collapseBtnEl.className = 'st-hud-btn st-hud-btn-icon';
-    collapseBtnEl.title = '折叠/展开遥测面板';
-    collapseBtnEl.textContent = '▾';
-    collapseBtnEl.addEventListener('click', () => {
-      collapsed = !collapsed;
-      syncUi();
-    });
-
-    // 1-Click Stage Mode / Native Mode switch (`Alt+S`)
-    toggleModeBtnEl = doc.createElement('button');
-    toggleModeBtnEl.type = 'button';
-    toggleModeBtnEl.className = 'st-hud-btn st-hud-btn-primary';
-    toggleModeBtnEl.title = '快捷键: Alt+S';
-    toggleModeBtnEl.addEventListener('click', () => {
-      onToggleStageMode?.();
       syncUi();
     });
 
@@ -240,9 +198,39 @@ export function createHudLayer({
     controlsBar.appendChild(diagBtnEl);
     controlsBar.appendChild(drawerBtnEl);
 
+    // 3. Always-Visible Mini Capsule Core: `[⚡ 超频 ON / ⚪ 原版]` + `[⚙]` + `[▸]`
+    toggleModeBtnEl = doc.createElement('button');
+    toggleModeBtnEl.type = 'button';
+    toggleModeBtnEl.className = 'st-hud-btn st-hud-btn-primary';
+    toggleModeBtnEl.title = '一键切换：超频引擎 <-> 原版酒馆 (快捷键 Alt+S)';
+    toggleModeBtnEl.addEventListener('click', () => {
+      onToggleStageMode?.();
+      syncUi();
+    });
+
+    quickGearBtnEl = doc.createElement('button');
+    quickGearBtnEl.type = 'button';
+    quickGearBtnEl.className = 'st-hud-btn st-hud-btn-icon st-hud-btn-gear';
+    quickGearBtnEl.title = '打开酒馆超频引擎设置面板';
+    quickGearBtnEl.textContent = '⚙';
+    quickGearBtnEl.addEventListener('click', () => {
+      onOpenPerfSettings?.();
+    });
+
+    collapseBtnEl = doc.createElement('button');
+    collapseBtnEl.type = 'button';
+    collapseBtnEl.className = 'st-hud-btn st-hud-btn-icon';
+    collapseBtnEl.title = '展开/收起实时监控详情';
+    collapseBtnEl.textContent = '▸';
+    collapseBtnEl.addEventListener('click', () => {
+      collapsed = !collapsed;
+      syncUi();
+    });
+
     rootEl.appendChild(telemetryBar);
     rootEl.appendChild(controlsBar);
     rootEl.appendChild(toggleModeBtnEl);
+    rootEl.appendChild(quickGearBtnEl);
     rootEl.appendChild(collapseBtnEl);
 
     doc.body.appendChild(rootEl);
@@ -266,7 +254,6 @@ export function createHudLayer({
   }
 
   function onGlobalKeyDown(ev) {
-    // `Alt+S` toggles Stage Mode <-> Native SillyTavern Mode
     if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.code === 'KeyS' || ev.key?.toLowerCase() === 's')) {
       ev.preventDefault();
       onToggleStageMode?.();
@@ -302,7 +289,6 @@ export function createHudLayer({
         syncTelemetryOnly();
       }
     }, 1000);
-    // Prevent Node test runner event loop from hanging on telemetry timer
     if (typeof pollTimer?.unref === 'function') {
       pollTimer.unref();
     }
@@ -319,25 +305,36 @@ export function createHudLayer({
     if (!telemetryEls || typeof getTelemetrySnapshot !== 'function') return;
     const snap = getTelemetrySnapshot();
     const setIfChanged = (node, val) => { if (node && node.textContent !== val) node.textContent = val; };
-    setIfChanged(telemetryEls.domMes, String(snap.domMesCount ?? 0));
-    setIfChanged(telemetryEls.virtualPool, `${snap.virtualPoolSize ?? 0}/${snap.virtualTotalCount ?? 0}`);
+    setIfChanged(telemetryEls.domMes, `${snap.domMesCount ?? 0}/${snap.virtualTotalCount ?? 0}`);
+    setIfChanged(telemetryEls.frozenMes, String(snap.frozenMesCount ?? 0));
     setIfChanged(telemetryEls.skippedReflows, String(snap.skippedReflows ?? 0));
-    setIfChanged(telemetryEls.fps, snap.ambient ? `${snap.fps || 60}` : 'IDLE·0%');
   }
 
   function syncUi() {
     if (!rootEl) return;
     const active = Boolean(isStageEnabled());
-    const layout = getLayoutMode?.() || 'standard';
-    const tailK = getTailSize?.() || 2;
+    const layout = getLayoutMode?.() || 'native';
+    const tailK = getTailSize?.() || 6;
     const ambient = Boolean(isAmbientAnimated?.());
+    const pillVisible = typeof isHudPillVisible === 'function' ? Boolean(isHudPillVisible()) : true;
     const snap = typeof getTelemetrySnapshot === 'function' ? getTelemetrySnapshot() : {};
 
+    rootEl.hidden = !pillVisible;
     rootEl.classList.toggle('is-stage-off', !active);
     rootEl.classList.toggle('is-collapsed', collapsed);
 
     if (layoutSelectEl) layoutSelectEl.value = layout;
-    if (tailSelectEl) tailSelectEl.value = String(tailK);
+    if (tailSelectEl) {
+      const kStr = String(tailK);
+      const optList = Array.from(tailSelectEl.options || tailSelectEl.children || []);
+      if (!optList.some((o) => o.value === kStr)) {
+        const dynOpt = bridge.getDocument().createElement('option');
+        dynOpt.value = kStr;
+        dynOpt.textContent = `视口 ${kStr} 层`;
+        tailSelectEl.appendChild(dynOpt);
+      }
+      tailSelectEl.value = kStr;
+    }
 
     if (galBacklogBtnEl) {
       galBacklogBtnEl.hidden = !(active && layout === 'gal');
@@ -351,16 +348,17 @@ export function createHudLayer({
     if (themeBtnEl) {
       const themeOn = Boolean(isThemeCompat?.());
       themeBtnEl.classList.toggle('is-active', themeOn);
-      themeBtnEl.textContent = themeOn ? '🎨 美化已兼容' : '🎨 美化兼容';
+      themeBtnEl.textContent = themeOn ? '🎨 原生美化' : '🎨 舞台深色';
     }
 
     if (ambientBtnEl) {
-      ambientBtnEl.textContent = ambient ? '✨ 动态舞台' : '🌙 静态0功耗';
+      ambientBtnEl.hidden = layout === 'native';
+      ambientBtnEl.textContent = ambient ? '✨ 动态画布' : '🌙 静态画布';
       ambientBtnEl.classList.toggle('is-active', ambient);
     }
 
     if (drawerBtnEl) {
-      const keepTop = Boolean(isKeepNativeTopBar?.());
+      const keepTop = layout === 'native' || Boolean(isKeepNativeTopBar?.());
       drawerBtnEl.hidden = keepTop;
       drawerBtnEl.classList.toggle('is-active', Boolean(snap.drawerOpen));
     }
@@ -371,7 +369,12 @@ export function createHudLayer({
     }
 
     if (toggleModeBtnEl) {
-      toggleModeBtnEl.textContent = active ? '切回原版 (Alt+S)' : '🎭 开启舞台模式 (Alt+S)';
+      toggleModeBtnEl.classList.toggle('is-active', active);
+      if (collapsed) {
+        toggleModeBtnEl.textContent = active ? '⚡ 超频 ON' : '⚪ 原版酒馆';
+      } else {
+        toggleModeBtnEl.textContent = active ? '🟢 超频运行中 (点此切回原版)' : '⚪ 已关 · 点此启动超频';
+      }
     }
 
     syncTelemetryOnly();
@@ -405,6 +408,7 @@ export function createHudLayer({
     syncUi,
     syncTelemetryOnly,
     setGalBacklogOpen,
+    setCollapsed: (next) => { collapsed = Boolean(next); syncUi(); },
     destroy,
     getElement: () => rootEl,
   };

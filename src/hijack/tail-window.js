@@ -14,8 +14,8 @@
  */
 
 export const MIN_TAIL_SIZE = 1;
-export const MAX_TAIL_SIZE = 6;
-export const DEFAULT_TAIL_SIZE = 2;
+export const MAX_TAIL_SIZE = 20;
+export const DEFAULT_TAIL_SIZE = 6;
 
 export function clampTailSize(value) {
   const num = Number(value);
@@ -43,6 +43,39 @@ export function getDirectMesChildren(chatEl) {
 }
 
 /**
+ * Releases any live `<iframe>` browsing contexts inside an unloading `.mes` element
+ * right before DOM removal so Chromium / Android WebView / GeckoView tears down the
+ * sub-document and V8 context immediately (0 zombie background timers or memory leaks).
+ *
+ * @param {Element|null} mesNode
+ * @returns {number} Number of iframes blanked & detached
+ */
+export function releaseMesIframes(mesNode) {
+  if (!mesNode || typeof mesNode.querySelectorAll !== 'function') return 0;
+  let released = 0;
+  try {
+    const iframes = mesNode.querySelectorAll('iframe');
+    for (let i = 0; i < iframes.length; i += 1) {
+      const frame = iframes[i];
+      try {
+        frame.setAttribute('src', 'about:blank');
+      } catch {
+        // Ignore
+      }
+      try {
+        frame.remove();
+      } catch {
+        // Ignore
+      }
+      released += 1;
+    }
+  } catch {
+    // Ignore synthetic DOM limitations
+  }
+  return released;
+}
+
+/**
  * Temporarily redirects any append operation on `chatEl` for a newly created `.mes[mesid="${targetMesId}"]`
  * so that its VERY FIRST DOM insertion lands right before `insertBeforeNode` (ascending `mesid` order).
  * Existing sibling `.mes` nodes are NEVER moved or detached (0 iframe reloads), and when `addOneMessage`
@@ -55,7 +88,7 @@ export function getDirectMesChildren(chatEl) {
  * @param {() => T} callback
  * @returns {T}
  */
-function withSortedFirstInsertion(chatEl, targetMesId, insertBeforeNode, callback) {
+export function withSortedFirstInsertion(chatEl, targetMesId, insertBeforeNode, callback) {
   if (!insertBeforeNode || insertBeforeNode.parentNode !== chatEl) {
     return callback();
   }
@@ -154,6 +187,7 @@ export function createTailWindow({
 
   const eventUnsubs = [];
   let boundEventSource = null;
+  let viewportDelegate = null;
 
   function applyNonDestructiveTruncationOverride() {
     const powerUser = bridge.getPowerUser();
@@ -321,13 +355,26 @@ export function createTailWindow({
         if (effectivePinned.has(mesId)) {
           decorateHydratedMesNode(node, mesId);
         } else {
-          node.remove();
-          prunedCount += 1;
+          // If bidirectional viewport windowing is attached, let viewport controller manage scroll-anchored unloading!
+          if (!viewportDelegate) {
+            releaseMesIframes(node);
+            node.remove();
+            prunedCount += 1;
+          }
         }
       } else {
         // Active tail floor: remove historical banner if it rolled into active tail
         undecorateHydratedMesNode(node);
       }
+    }
+
+    if (viewportDelegate && enabled) {
+      prunedCount += viewportDelegate.onTailLifecyclePrune({
+        cutoffIndex,
+        chatLength,
+        tailSize: effectiveTail,
+        pinnedMesIds: effectivePinned,
+      });
     }
 
     const summary = notifyBoundary(prunedCount);
@@ -367,18 +414,32 @@ export function createTailWindow({
       return existing;
     }
 
-    // Find the first currently mounted `.mes` with `mesid > id` so `#chat > .mes` stays sorted
+    // Find the first currently mounted `.mes` with `mesid > id` (or bottom spacer / fast stream) so `#chat > .mes` stays sorted
     const nextHigherSibling = mesChildren.find((el) => {
       const sibId = Number(el.getAttribute('mesid'));
       return Number.isFinite(sibId) && sibId > id;
-    }) || null;
+    }) || chatEl.querySelector?.('#st-oce-bottom-spacer, #st-fast-stream') || null;
 
     withSortedFirstInsertion(chatEl, id, nextHigherSibling, () => {
-      bridge.addOneMessage(chat[id], {
-        type: 'normal',
-        forceId: id,
-        scroll: false,
-      });
+      const prevGuard = isInternalMounting;
+      isInternalMounting = true;
+      try {
+        bridge.addOneMessage(chat[id], {
+          type: 'normal',
+          forceId: id,
+          scroll: false,
+        });
+        const evSource = bridge.getEventSource();
+        const evTypes = bridge.getEventTypes();
+        if (evSource && typeof evSource.emit === 'function') {
+          try { evSource.emit('TH_REQUEST_RENDER_MESSAGE', id); } catch {}
+          if (evTypes?.MORE_MESSAGES_LOADED) {
+            try { evSource.emit(evTypes.MORE_MESSAGES_LOADED); } catch {}
+          }
+        }
+      } finally {
+        isInternalMounting = prevGuard;
+      }
     });
 
     const mounted = getDirectMesChildren(chatEl).find((el) => Number(el.getAttribute('mesid')) === id) || null;
@@ -415,8 +476,17 @@ export function createTailWindow({
     if (chatEl && id < cutoffIndex) {
       const node = getDirectMesChildren(chatEl).find((el) => Number(el.getAttribute('mesid')) === id);
       if (node) {
-        node.remove();
-        removed = true;
+        undecorateHydratedMesNode(node);
+        if (viewportDelegate && viewportDelegate.isFloorInCurrentWindow(id)) {
+          // Floor is currently visible on screen; keep it mounted in the viewport window without pinned badge!
+          removed = false;
+        } else {
+          viewportDelegate?.recordHeightBeforeUnload?.(id, node);
+          releaseMesIframes(node);
+          node.remove();
+          removed = true;
+          viewportDelegate?.refreshSpacers?.();
+        }
       }
     }
 
@@ -460,6 +530,8 @@ export function createTailWindow({
     return tailSize;
   }
 
+  let isInternalMounting = false;
+
   function bindEvents() {
     const evSource = bridge.getEventSource();
     const evTypes = bridge.getEventTypes();
@@ -467,6 +539,7 @@ export function createTailWindow({
     boundEventSource = evSource;
 
     const onChatChanged = () => {
+      if (isInternalMounting) return;
       pinnedMesIds.clear();
       if (enabled) {
         pruneChatTail();
@@ -474,6 +547,7 @@ export function createTailWindow({
     };
 
     const onMessageLifecycle = () => {
+      if (isInternalMounting) return;
       if (enabled) {
         pruneChatTail();
       }
@@ -534,7 +608,21 @@ export function createTailWindow({
     }
 
     if (reprintNativeChat) {
-      bridge.printMessages();
+      const p = bridge.printMessages();
+      Promise.resolve(p)
+        .then(() => {
+          if (enabled) return;
+          const evSource = bridge.getEventSource();
+          const evTypes = bridge.getEventTypes();
+          if (evSource && typeof evSource.emit === 'function' && evTypes?.MORE_MESSAGES_LOADED) {
+            try {
+              evSource.emit(evTypes.MORE_MESSAGES_LOADED);
+            } catch {
+              // Ignore
+            }
+          }
+        })
+        .catch(() => {});
     }
   }
 
@@ -559,5 +647,15 @@ export function createTailWindow({
     isFloorPinned: (mesId) => pinnedMesIds.has(Number(mesId)),
     isEnabled: () => enabled,
     getActiveDomMesCount: () => getDirectMesChildren(bridge.getChatElement()).length,
+    attachViewportDelegate: (delegate) => { viewportDelegate = delegate; },
+    runWithInternalMountGuard: (fn) => {
+      const prev = isInternalMounting;
+      isInternalMounting = true;
+      try {
+        return fn();
+      } finally {
+        isInternalMounting = prev;
+      }
+    },
   };
 }

@@ -571,13 +571,14 @@ async function runAllTests() {
 
   assert.equal(harness.win.STStageHost, host, 'Exposes window.STStageHost');
   assert.ok(harness.doc.body.classList.contains('st-stage-mode'));
+  assert.ok(harness.doc.body.classList.contains('st-oce-native-ui'), 'Defaults to 100% Native SillyTavern UI mode');
   assert.equal(harness.chatEl.parentElement, harness.sheld, '#chat parent #sheld is 100% preserved');
   assert.equal(harness.chatEl.reparentMoves, 0, '#chat was NEVER moved via appendChild/insertBefore');
-  assert.equal(harness.sheld.children[0].id, 'st-virtual-history', '#st-virtual-history inserted right BEFORE #chat');
-  assert.equal(harness.sheld.children[1].id, 'chat', '#chat remains direct child of #sheld');
+  assert.equal(harness.sheld.children[0].id, 'chat', '#sheld direct child #chat untouched in native flow');
+  assert.equal(harness.chatEl.children[0].id, 'st-oce-top-spacer', 'In-place #st-oce-top-spacer mounted inside #chat');
 
-  // Verify K = 2 tail pruning
-  assert.equal(host.getTelemetry().domMesCount, 2, 'Pruned #chat down to K=2 active floors');
+  // Verify K = 2 active tail pruning at bottom
+  assert.equal(host.getTelemetry().domMesCount, 2, 'Pruned #chat down to K=2 active floors at bottom');
   assert.equal(tailFloor1998.reparentMoves, 0, 'Active floor 1998 never re-parented (0 iframe reloads)');
   assert.equal(tailFloor1999.reparentMoves, 0, 'Active floor 1999 never re-parented (0 iframe reloads)');
 
@@ -590,14 +591,12 @@ async function runAllTests() {
     'JSON.stringify preserves user original chat_truncation=100 so settings.json is NEVER dirtied!',
   );
 
-  // Verify Virtual History renders O(1) bounded pool (~10-16 cards) across 1,998 historical floors with 0 iframes
+  // Verify in-place viewport window stats across 2,000 floors
   const vhStats = host.virtualHistory.getStats();
   assert.equal(vhStats.cutoffIndex, 1998);
-  assert.ok(vhStats.renderedPoolSize > 0 && vhStats.renderedPoolSize <= 18, `Virtual pool bounded (${vhStats.renderedPoolSize})`);
-  const vhHtmlDump = host.virtualHistory.getElement().children
-    .map((c) => c.children.map((card) => card.children.map((x) => x.innerHTML).join('')).join(''))
-    .join('');
-  assert.ok(!vhHtmlDump.includes('<iframe'), '0 zombie iframes inside #st-virtual-history');
+  assert.equal(vhStats.renderedPoolSize, 2);
+  assert.equal(vhStats.unloadedCount, 1998);
+  assert.ok(vhStats.totalVirtualHeight > 100000);
 
   // Verify Hydrating Historical Floor #42 inserts in exact sorted `mesid` order without moving 1998 or 1999!
   const hydrated42 = host.hydrateFloor(42);
@@ -902,15 +901,15 @@ async function runAllTests() {
     // Auto-selected `ultra` from RTX 4060 Ti profile!
     assert.equal(hostPerf.getPerformanceState().perfTier, 'ultra');
     assert.equal(hostPerf.getTelemetry().fpsCap, PERFORMANCE_TIERS.ultra.fpsCap);
-    assert.equal(hostPerf.getTailSize(), 4);
+    assert.equal(hostPerf.getTailSize(), 8);
     assert.ok(hPerf.doc.getElementById('st-stage-host-ext-settings'), 'Inline settings panel mounted into #extensions_settings');
 
-    // Switch chip model manually to `mob-sd-6xx` -> auto-applies `eco` (30 FPS, stream 20Hz, K=1, canvas OFF, reduceMotion ON)
+    // Switch chip model manually to `mob-sd-6xx` -> auto-applies `eco` (30 FPS, stream 20Hz, K=4, canvas OFF, reduceMotion ON)
     hostPerf.setChipModel('mob-sd-6xx');
     assert.equal(hostPerf.getPerformanceState().perfTier, 'eco');
     assert.equal(hostPerf.getTelemetry().fpsCap, 30);
     assert.equal(hostPerf.getTelemetry().streamHz, 20);
-    assert.equal(hostPerf.getTailSize(), 1);
+    assert.equal(hostPerf.getTailSize(), 4);
     assert.equal(hostPerf.getTelemetry().canvasEnabled, false);
     assert.ok(hPerf.doc.body.classList.contains('st-reduce-motion'));
 
@@ -939,9 +938,9 @@ async function runAllTests() {
     hostPerf.destroy();
   }
 
-  console.log('▶ [9/9] Testing SillyDroid Android Host Bridge (WebView + GeckoView), Thermal/Power-Save Step-Down, Glass Theme Auto-Link & v0.4.0 Global Alias...');
+  console.log('▶ [9/10] Testing SillyDroid Android Host Bridge (WebView + GeckoView), Thermal/Power-Save Step-Down, Glass Theme Auto-Link & v0.5.0 Global Alias...');
   {
-    assert.equal(EXTENSION_VERSION, '0.4.0');
+    assert.equal(EXTENSION_VERSION, '0.5.0');
 
     const hDroid = createMockStHarness(60);
     hDroid.doc.documentElement.setAttribute('data-sillydroid-theme', 'glass');
@@ -1037,7 +1036,70 @@ async function runAllTests() {
     assert.equal(hDroid.win.STStageHost, undefined);
   }
 
-  console.log('\n✅ ALL ST-OVERCLOCKING ENGINE (酒馆超频引擎) v0.4.0 ARCHITECTURAL SELF-TESTS PASSED (9/9 suites, 0 errors)!');
+  console.log('▶ [10/10] Testing v0.5.0 Bidirectional Viewport Window (Dynamic Mount / Freeze / Unload), Exact 1:1 Spacer Height Conservation & HUD Pill Toggle...');
+  {
+    const hScroll = createMockStHarness(300);
+    hScroll.chatEl.clientHeight = 600;
+    hScroll.chatEl.scrollHeight = 300 * 140;
+
+    // Attach an iframe inside floor #299 to verify clean `about:blank` teardown on scroll-away unload
+    const tail299 = hScroll.chatEl.querySelector('.mes[mesid="299"]');
+    const tailIframe = hScroll.doc.createElement('iframe');
+    tailIframe.setAttribute('src', 'blob:https://st/wave-299');
+    tail299.appendChild(tailIframe);
+
+    const hostScroll = createStageHost({
+      injectedDeps: hScroll.deps,
+      initialTailSize: 5,
+      enableTelemetry: false,
+    });
+    await hostScroll.init();
+
+    // At bottom: floors 295..299 mounted
+    let mountedIds = hScroll.chatEl.children
+      .filter((c) => c.classList.contains('mes'))
+      .map((c) => Number(c.getAttribute('mesid')));
+    assert.deepEqual(mountedIds, [295, 296, 297, 298, 299]);
+
+    // Scroll UP to middle of chat (around floor #120) -> mounts real `.mes` around #120, tags outer floors `.st-oce-frozen`, and UNLOADS #295..#299!
+    hostScroll.scrollToFloor(120);
+    mountedIds = hScroll.chatEl.children
+      .filter((c) => c.classList.contains('mes'))
+      .map((c) => Number(c.getAttribute('mesid')));
+    assert.ok(mountedIds.includes(120), 'Target floor #120 dynamically mounted as genuine native .mes');
+    assert.ok(!mountedIds.includes(299), 'Off-screen bottom floor #299 unloaded when scrolled up to #120');
+    assert.equal(tailIframe.getAttribute('src'), 'about:blank', 'Unloaded floor iframe browsing context blanked & released');
+    assert.equal(
+      mountedIds.every((v, i, a) => i === 0 || a[i - 1] < v),
+      true,
+      'Mounted .mes window strictly sorted ascending',
+    );
+
+    const frozenNodes = hScroll.chatEl.children.filter((c) => c.classList?.contains('st-oce-frozen'));
+    assert.ok(frozenNodes.length >= 2, 'Outer buffer floors marked .st-oce-frozen (content-visibility: auto)');
+
+    // Verify 1:1 spacer + mounted height conservation (zero scroll bar shrinkage / jump!)
+    const { top: topSp, bottom: botSp } = hostScroll.virtualHistory.getSpacers();
+    const topH = parseFloat(topSp.style.height) || 0;
+    const botH = parseFloat(botSp.style.height) || 0;
+    const mountedSum = mountedIds.reduce((acc, id) => acc + hostScroll.virtualHistory.getHeightIndex().getHeight(id), 0);
+    const totalExpected = hostScroll.virtualHistory.getHeightIndex().getTotalHeight();
+    assert.ok(
+      Math.abs((topH + mountedSum + botH) - totalExpected) < 1,
+      `Exact 1:1 scroll height conservation: ${topH} + ${mountedSum} + ${botH} === ${totalExpected}`,
+    );
+
+    // Verify HUD mini-pill visibility toggle
+    assert.equal(hostScroll.isHudPillVisible(), true);
+    hostScroll.setHudPillVisible(false);
+    assert.equal(hostScroll.isHudPillVisible(), false);
+    assert.ok(hScroll.doc.body.classList.contains('st-hide-hud-pill'));
+    assert.equal(hostScroll.hudLayer.getElement().hidden, true);
+
+    hostScroll.destroy();
+  }
+
+  console.log('\n✅ ALL ST-OVERCLOCKING ENGINE (酒馆超频引擎) v0.5.0 ARCHITECTURAL SELF-TESTS PASSED (10/10 suites, 0 errors)!');
 }
 
 runAllTests().catch((err) => {

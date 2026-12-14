@@ -1,7 +1,7 @@
-# ST-Overclocking Engine · 酒馆超频引擎 (v0.4.0)
+# ST-Overclocking Engine · 酒馆超频引擎 (v0.5.0)
 
-> **零核心补丁 (Zero-Core-Patch)** 的 SillyTavern 高性能多层渲染引擎、PC / 移动端 / **SillyDroid** 芯片自动帧率定档、酒馆主题美化无损兼容与跨设备局域网日志排障宿主。  
-> **100% 原生通吃**现有预设、正则、第三方 CSS 主题皮肤、世界书与 **TavernHelper (`JS-Slash-Runner` v4.13.0+)** / **MVU** / **ST-UniPhone** 沙箱生态——角色卡与脚本作者无需二次适配，纯 ES2022 + 原生 CSS 零构建开箱即用。
+> **100% 原版酒馆 UI 零侵入 · 零核心补丁 (Zero-Core-Patch)** 的 SillyTavern 高性能视口动态滑窗渲染引擎、PC / 移动端 / **SillyDroid** 芯片自动帧率定档与跨设备局域网日志排障扩展。  
+> **开箱保持 100% 原版酒馆顶栏、满屏气泡占比与输入框毛玻璃质感**，在原生 `#chat` 内按屏幕视口自动执行楼层前端 **动态加载 · 冻结保形 · 等高卸载（双层手指锚点锁防滑条偏移）**，100% 通吃预设、正则、第三方 CSS 主题与 **TavernHelper (`JS-Slash-Runner` v4.13.0+)** / **双马尾** / **浪潮** / **MVU** / **ST-UniPhone** 沙箱生态。
 
 ---
 
@@ -40,8 +40,10 @@
 5. **SillyDroid 安卓一体包专属主动适配**
    - 自动探测 `window.SillyDroidAndroidHostBridge`（兼容 `Android WebView` 与 `GeckoView` 火狐双内核）：针对手机同机同时运行 Linux Node.js 后端与前端浏览器的算力共享特性，智能切入 `45Hz 移动温控档`（若读取到安卓系统**省电模式、机身发热控温或 ≤15% 低电量**则自动降为 `30Hz 省电档`）。
    - 采用 `100dvh` 动态视口高度 + `safe-area-inset` 全面屏安全边距，完美适配 SillyDroid `50%~100%` 界面密度缩放与安卓软键盘顶起；检测到 SillyDroid 内置 `glass` 毛玻璃主题时自动开启美化兼容，并防误触顶部下拉刷新与避让右侧悬浮日志球。
-6. **`🎨 酒馆主题美化兼容` & 跨设备同 Wi-Fi 局域网远程日志台 (`src/telemetry/*` + `server-plugin/*`)**
-   - 开启 **`🎨 美化兼容`** 后完整保留 `#bg1 / #bg_custom` 背景图、原版顶栏（兼容 `MovingUI`）及 `--SmartTheme*` 主题配色字体；可选装零依赖后端诊断插件，在手机/SillyDroid 跑酒馆时由同 Wi-Fi 电脑浏览器直连 `http://<手机IP>:18910/?token=XXXXXX` 查看实时脱敏日志与卡顿归因。
+6. **`📡 TavernWeave (TW) 同 Wi-Fi 6 位 PIN 码联调 · 实机截图 & 开启前后性能/发热 A/B 对比 (`src/telemetry/*`)**
+   - **同一网络 6 位纯数字 PIN 码免输 IP 配对**：支持**双向配对**——电脑端运行 TW 的 `oce-lan-bridge.mjs serve` 开启接收台后，**手机端（如 SillyDroid）无需安装任何后端插件**，直接在右上角展开 `📡 日志` 输入 6 位 PIN 码即可直连电脑；若安装了可选后端插件 `server-plugin`，也可由电脑端通过 `--pin <6位码>` 自动扫描同网段认领。
+   - **实机画面截图与性能/发热控制对比直传 PC**：电脑端可远程（或在手机面板一键）触发**实机视口 `.png` 截图 + 布局坐标检测**（免 ADB、免录屏授权），以及**一键自动对比 OCE 开启前后的帧率、DOM/Iframe 内存占用、SillyDroid 安卓真实机身热状态 (`thermalStatus`) 与发热负载评分**，自动回传完整报告与前后对比图到电脑目录。
+   - **⚠️ 云酒馆边界声明（重要）**：**6 位 PIN 码直连配对仅支持「同一局域网 / 同一 Wi-Fi」（或同机本地酒馆）**。**云酒馆 / 公网远程服务器部署暂不支持 PIN 码远程配对调试**（未内置公网穿透中继），云酒馆环境请直接点击诊断面板右下角的 **`📥 下载脱敏诊断包 (.json)`** 离线导出发给开发端排查。
 
 ---
 

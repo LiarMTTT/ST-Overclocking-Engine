@@ -13,6 +13,8 @@ export function createSettingsPanel({
   bridge,
   stageBus,
   getState,
+  onToggleStageMode,
+  onToggleHudPill,
   onSelectChipModel,
   onRedetectHardware,
   onSelectTier,
@@ -29,6 +31,58 @@ export function createSettingsPanel({
   function buildFormInstance(doc, isModal = false) {
     const wrap = doc.createElement('div');
     wrap.className = isModal ? 'st-sp-form is-modal' : 'st-sp-form is-inline';
+
+    // --- Section 0: Master Overclocking Engine <-> Native SillyTavern Switch ---
+    const masterSec = doc.createElement('section');
+    masterSec.className = 'st-sp-section st-sp-master-card';
+
+    const masterRow = doc.createElement('div');
+    masterRow.className = 'st-sp-sec-header';
+
+    const masterInfo = doc.createElement('div');
+    masterInfo.className = 'st-sp-master-info';
+    const masterTitle = doc.createElement('strong');
+    masterTitle.className = 'st-sp-sec-title';
+    masterTitle.textContent = '0. 超频引擎总开关（随时无损切回原版酒馆）';
+    const masterStats = doc.createElement('div');
+    masterStats.className = 'st-sp-hw-line-sub';
+    masterInfo.appendChild(masterTitle);
+    masterInfo.appendChild(masterStats);
+
+    const masterToggleBtn = doc.createElement('button');
+    masterToggleBtn.type = 'button';
+    masterToggleBtn.className = 'st-sp-btn st-sp-master-btn';
+    masterToggleBtn.addEventListener('click', () => {
+      onToggleStageMode?.();
+      syncAll();
+    });
+
+    masterRow.appendChild(masterInfo);
+    masterRow.appendChild(masterToggleBtn);
+    masterSec.appendChild(masterRow);
+
+    const hudPillCbLabel = doc.createElement('label');
+    hudPillCbLabel.className = 'st-sp-check-row';
+    const hudPillCb = doc.createElement('input');
+    hudPillCb.type = 'checkbox';
+    hudPillCb.className = 'st-sp-checkbox';
+    hudPillCb.addEventListener('change', () => {
+      onToggleHudPill?.(Boolean(hudPillCb.checked));
+      syncAll();
+    });
+    const hudPillTxt = doc.createElement('div');
+    hudPillTxt.className = 'st-sp-check-text';
+    const hudPillMain = doc.createElement('span');
+    hudPillMain.className = 'st-sp-check-title';
+    hudPillMain.textContent = '🎈 在顶栏下方显示迷你快捷开关胶囊 ([⚡ 超频 ON | ⚙])';
+    const hudPillSub = doc.createElement('span');
+    hudPillSub.className = 'st-sp-check-hint';
+    hudPillSub.textContent = '若希望聊天界面 100% 零悬浮物，可取消勾选，后续直接在顶栏「📦 扩展」此处开关即可。';
+    hudPillTxt.appendChild(hudPillMain);
+    hudPillTxt.appendChild(hudPillSub);
+    hudPillCbLabel.appendChild(hudPillCb);
+    hudPillCbLabel.appendChild(hudPillTxt);
+    masterSec.appendChild(hudPillCbLabel);
 
     // --- Section 1: Hardware Chip Auto-Profiler ---
     const hwCard = doc.createElement('section');
@@ -213,8 +267,8 @@ export function createSettingsPanel({
     const backdropSelect = doc.createElement('select');
     backdropSelect.className = 'st-sp-select';
     for (const optDef of [
-      { v: 'strip', t: '⚡ 极速剥离毛玻璃（强烈推荐：大幅提帧、降手机发热）' },
-      { v: 'keep', t: '✨ 保留酒馆主题毛玻璃模糊（仅建议桌面独显开启）' },
+      { v: 'keep', t: '✨ 保留酒馆原版输入框与顶栏毛玻璃（默认推荐：防文字重叠、100%原版质感）' },
+      { v: 'strip', t: '⚡ 剥离毛玻璃并改用不透明底色（仅极低配/云桌面极限省 GPU 时开启）' },
     ]) {
       const o = doc.createElement('option');
       o.value = optDef.v;
@@ -283,12 +337,12 @@ export function createSettingsPanel({
       min: 10, max: 60, step: 2, unit: ' Hz', key: 'streamHz',
     });
     const tailSlider = makeSliderRow({
-      label: '活跃交互沙箱尾窗楼层数 (K)',
-      min: 1, max: 6, step: 1, unit: ' 层', key: 'tailSize',
+      label: '屏幕视口活跃渲染楼层数 (Active Window)',
+      min: 2, max: 20, step: 1, unit: ' 层', key: 'tailSize',
     });
     const overscanSlider = makeSliderRow({
-      label: '虚拟历史上下预挂载缓冲池 (Overscan)',
-      min: 1, max: 10, step: 1, unit: ' 层', key: 'overscan',
+      label: '视口上下冻结保形缓冲层数 (Frozen Buffer)',
+      min: 1, max: 6, step: 1, unit: ' 层', key: 'overscan',
     });
     const dprSlider = makeSliderRow({
       label: '高清屏画布像素倍率上限 (DPR Cap)',
@@ -315,6 +369,7 @@ export function createSettingsPanel({
     customSec.appendChild(ambientRow.row);
     customSec.appendChild(motionRow.row);
 
+    wrap.appendChild(masterSec);
     wrap.appendChild(hwCard);
     wrap.appendChild(tierSec);
     wrap.appendChild(themeSec);
@@ -322,6 +377,9 @@ export function createSettingsPanel({
 
     return {
       root: wrap,
+      masterToggleBtn,
+      masterStats,
+      hudPillCb,
       hwChipLine,
       hwReasonLine,
       chipSelect,
@@ -349,6 +407,15 @@ export function createSettingsPanel({
     const tierId = state.perfTier || 'high';
     const tierDef = PERFORMANCE_TIERS[tierId] || PERFORMANCE_TIERS.custom;
 
+    const isEnabled = state.stageEnabled !== false;
+    b.masterToggleBtn.textContent = isEnabled ? '🟢 超频运行中 · 点击切回原版' : '⚪ 当前为原版 · 点击启动超频';
+    b.masterToggleBtn.classList.toggle('is-active', isEnabled);
+    const vp = state.viewport || {};
+    b.masterStats.textContent = isEnabled
+      ? `当前状态：100% 原版 UI 视口动态调度中（活跃渲染 ${vp.activeCount ?? 0} 层 · 冻结保形 ${vp.frozenCount ?? 0} 层 · 等高卸载释放 ${vp.unloadedCount ?? 0} 层）`
+      : '当前状态：已切回原版酒馆全量 DOM 模式（点击右侧按钮即可恢复视口动态超频）。';
+    b.hudPillCb.checked = state.showHudPill !== false;
+
     const memPart = hw.memoryGb > 0 ? ` · ${hw.memoryGb}GB 内存` : '';
     const sd = hw.sillyDroid;
     const sdBattPart = (sd?.detected && sd.batteryPercent !== null)
@@ -372,7 +439,7 @@ export function createSettingsPanel({
 
     b.themeCompatCb.checked = Boolean(state.themeCompat);
     b.keepTopBarCb.checked = Boolean(state.keepNativeTopBar);
-    b.backdropSelect.value = cfg.backdropPolicy || 'strip';
+    b.backdropSelect.value = cfg.backdropPolicy || 'keep';
 
     const syncSlider = (sl, val) => {
       const str = String(val);
@@ -381,11 +448,11 @@ export function createSettingsPanel({
     };
     syncSlider(b.fpsSlider, cfg.fpsCap ?? 60);
     syncSlider(b.streamSlider, cfg.streamHz ?? 60);
-    syncSlider(b.tailSlider, cfg.tailSize ?? 2);
-    syncSlider(b.overscanSlider, cfg.overscan ?? 4);
+    syncSlider(b.tailSlider, cfg.tailSize ?? 6);
+    syncSlider(b.overscanSlider, cfg.overscan ?? 2);
     syncSlider(b.dprSlider, cfg.dprCap ?? 1.75);
 
-    b.canvasCb.checked = cfg.canvasEnabled !== false;
+    b.canvasCb.checked = Boolean(cfg.canvasEnabled);
     b.ambientCb.checked = Boolean(cfg.ambientAnimated);
     b.motionCb.checked = Boolean(cfg.reduceMotion);
   }
@@ -533,6 +600,8 @@ export function createSettingsPanel({
     if (stageBus?.on && busUnsubs.length === 0) {
       busUnsubs.push(
         stageBus.on('perf:updated', () => syncAll()),
+        stageBus.on('stage:enabled', () => syncAll()),
+        stageBus.on('virtual:rendered', () => syncAll()),
         stageBus.on('stage:ambient', () => syncAll()),
       );
     }
