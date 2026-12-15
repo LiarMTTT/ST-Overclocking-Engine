@@ -1,8 +1,7 @@
 /**
  * @file index.js
- * ST-Overclocking Engine · 酒馆超频引擎 v0.4.0 — Zero-Core-Patch SillyTavern Rendering Host,
- * PC/Mobile/SillyDroid Hardware Chip Auto-Tiering & Theme-Compatible Virtual Stage Extension.
- * Compatible with SillyTavern v1.14.0, v1.18.0, and v1.19.1 + SillyDroid (WebView & GeckoView) + TavernHelper (v4.13.0).
+ * ST-Overclocking Engine · 酒馆超频引擎
+ * Entry point for the native viewport, device preferences and on-demand diagnostics.
  */
 
 import { StageEventBus, StreamTagExtractor, parseTagAttributes } from './src/core/event-bus.js';
@@ -50,6 +49,7 @@ import {
   StageTelemetryAgent,
   createTelemetryAgent,
   renderDiagnosticsModal,
+  createDiagnosticViews,
   sanitizePayload,
   captureViewportScreenshot,
   captureViewportLayoutMap,
@@ -59,7 +59,7 @@ import {
 
 export const EXTENSION_NAME = 'st-overclocking-engine';
 export const LEGACY_EXTENSION_NAME = 'st-stage-host';
-export const EXTENSION_VERSION = '0.5.0';
+export const EXTENSION_VERSION = '0.6.0';
 
 const VALID_LAYOUTS = new Set(LAYOUT_MODES.map((m) => m.id));
 
@@ -76,7 +76,7 @@ export function createStageHost(options = {}) {
 
   let stageEnabled = false;
   let initialized = false;
-  // v0.5.0 Default: 100% Native SillyTavern UI (`layoutMode = 'native'`, `themeCompat = true`, `keepNativeTopBar = true`)
+  // Keep the native layout and toolbar on first use.
   let layoutMode = VALID_LAYOUTS.has(options.initialLayout) ? options.initialLayout : 'native';
 
   let hardwareProfile = options.hardwareProfile
@@ -103,6 +103,11 @@ export function createStageHost(options = {}) {
     ...(hasExplicitInitialTail ? { tailSize: clampTailSize(options.initialTailSize) } : {}),
     ...(options.initialAmbient !== undefined ? { ambientAnimated: Boolean(options.initialAmbient) } : {}),
   });
+  let autoHardwareTier = chipSelectionId === 'auto'
+    && options.initialPerfTier === undefined
+    && options.initialPerfConfig === undefined
+    && !hasExplicitInitialTail
+    && options.initialAmbient === undefined;
 
   const eventCleanups = [];
 
@@ -121,11 +126,6 @@ export function createStageHost(options = {}) {
           themeCompat,
           keepNativeTopBar,
           showHudPill,
-          chipSelectionId,
-          perfTier,
-          perfConfig: { ...perfConfig },
-          tailSize: perfConfig.tailSize,
-          ambientAnimated: perfConfig.ambientAnimated,
         };
     }
     // Keep legacy key mirrored for backward compatibility with older scripts & benchmarks
@@ -133,25 +133,65 @@ export function createStageHost(options = {}) {
     return extSettings[EXTENSION_NAME];
   }
 
-  function persistAllSettings() {
-    const store = readPersistedSettings();
-    if (!store) return;
-    store.layoutMode = layoutMode;
-    store.themeCompat = themeCompat;
-    store.keepNativeTopBar = keepNativeTopBar;
-    store.showHudPill = showHudPill;
-    store.chipSelectionId = chipSelectionId;
-    store.perfTier = perfTier;
-    store.perfConfig = { ...perfConfig };
-    store.tailSize = perfConfig.tailSize;
-    store.ambientAnimated = perfConfig.ambientAnimated;
+  function getLocalPerfStorage() {
+    try {
+      const win = bridge.getWindow();
+      const storage = win?.localStorage;
+      if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') return null;
+      storage.getItem(`${EXTENSION_NAME}:perf:probe`);
+      const store = readPersistedSettings();
+      if (!store) return null;
+      let namespace = store.localPerfNamespace;
+      if (typeof namespace !== 'string' || !/^[a-f0-9]{32}$/.test(namespace)) {
+        const crypto = win?.crypto;
+        if (!crypto?.getRandomValues) return null;
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        namespace = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+        store.localPerfNamespace = namespace;
+        bridge.saveSettingsDebounced?.();
+      }
+      return { storage, key: `${EXTENSION_NAME}:perf:v1:${namespace}` };
+    } catch {
+      return null;
+    }
   }
 
-  function persistSetting(key, value) {
-    const store = readPersistedSettings();
-    if (store) {
-      store[key] = value;
+  function readLocalPerfSettings() {
+    try {
+      const target = getLocalPerfStorage();
+      if (!target) return null;
+      const saved = JSON.parse(target.storage.getItem(target.key));
+      return saved?.schema === 1 && typeof saved === 'object' ? saved : null;
+    } catch {
+      return null;
     }
+  }
+
+  function persistLocalPerfSettings() {
+    try {
+      const target = getLocalPerfStorage();
+      target?.storage.setItem(target.key, JSON.stringify({
+        schema: 1,
+        chipSelectionId,
+        perfTier,
+        perfConfig,
+        autoHardwareTier,
+      }));
+    } catch {
+      // Storage can be unavailable or full; current-session settings still work.
+    }
+  }
+
+  function persistAccountSettings(values) {
+    const store = readPersistedSettings();
+    if (!store || !Object.keys(values).some(key => store[key] !== values[key])) return;
+    Object.assign(store, values);
+    if (initialized) bridge.saveSettingsDebounced?.();
+  }
+
+  function persistAllSettings() {
+    persistAccountSettings({ layoutMode, themeCompat, keepNativeTopBar, showHudPill });
+    persistLocalPerfSettings();
   }
 
   const canvasStage = createCanvasStage({
@@ -174,8 +214,8 @@ export function createStageHost(options = {}) {
     bridge,
     stageBus,
     initialTailSize: perfConfig.tailSize,
-    onBoundaryChange: ({ cutoffIndex }) => {
-      virtualHistory?.setCutoffIndex(cutoffIndex);
+    onBoundaryChange: ({ cutoffIndex }, viewportSynced) => {
+      if (!viewportSynced) virtualHistory?.setCutoffIndex(cutoffIndex);
     },
   });
 
@@ -286,6 +326,7 @@ export function createStageHost(options = {}) {
       perfTier,
       tierLabel: (PERFORMANCE_TIERS[perfTier] || PERFORMANCE_TIERS.custom).label,
       tierBadge: (PERFORMANCE_TIERS[perfTier] || PERFORMANCE_TIERS.custom).shortBadge,
+      autoHardwareTier,
       perfConfig: { ...perfConfig },
       themeCompat,
       keepNativeTopBar,
@@ -303,7 +344,8 @@ export function createStageHost(options = {}) {
     };
   }
 
-  function applyPerformanceTier(nextTierId) {
+  function applyPerformanceTier(nextTierId, { auto = false } = {}) {
+    autoHardwareTier = auto;
     if (!PERFORMANCE_TIERS[nextTierId] || nextTierId === 'custom') {
       perfTier = 'custom';
     } else {
@@ -321,17 +363,18 @@ export function createStageHost(options = {}) {
     chipSelectionId = nextChipCatalogId || 'auto';
     const resolved = resolveChipSelection(chipSelectionId, hardwareProfile);
     chipSelectionId = resolved.chipSelectionId;
-    return applyPerformanceTier(resolved.recommendedTier);
+    return applyPerformanceTier(resolved.recommendedTier, { auto: chipSelectionId === 'auto' });
   }
 
   function resetAutoHardwareTier() {
     hardwareProfile = detectDeviceHardware(bridge.getWindow(), bridge.getDocument());
     chipSelectionId = 'auto';
     const resolved = resolveChipSelection('auto', hardwareProfile);
-    return applyPerformanceTier(resolved.recommendedTier);
+    return applyPerformanceTier(resolved.recommendedTier, { auto: true });
   }
 
   function updatePerformanceConfig(partial = {}) {
+    autoHardwareTier = false;
     perfConfig = clampPerfConfig({
       ...perfConfig,
       ...partial,
@@ -418,6 +461,7 @@ export function createStageHost(options = {}) {
     onSelectChipModel: (chipId) => setChipModel(chipId),
     onRedetectHardware: () => resetAutoHardwareTier(),
     onSelectTier: (tid) => applyPerformanceTier(tid),
+    onOpenDiagnostics: (options) => createDiagnosticViews(ensureTelemetryAgent(), options),
     onUpdatePerfConfig: (partial) => updatePerformanceConfig(partial),
     onUpdateThemeCompat: (opts) => setThemeCompat(opts),
   });
@@ -432,6 +476,7 @@ export function createStageHost(options = {}) {
     onToggleDrawer: () => nativeDrawer.toggle(),
     getTailSize: () => tailWindow.getTailSize(),
     onChangeTailSize: (nextK) => {
+      autoHardwareTier = false;
       const k = tailWindow.setTailSize(nextK);
       perfConfig = clampPerfConfig({ ...perfConfig, tailSize: k });
       persistAllSettings();
@@ -439,6 +484,7 @@ export function createStageHost(options = {}) {
     },
     isAmbientAnimated: () => canvasStage.isAmbientAnimated(),
     onToggleAmbient: (active) => {
+      autoHardwareTier = false;
       if (active && !canvasStage.isCanvasEnabled()) {
         canvasStage.setCanvasEnabled(true);
         perfConfig.canvasEnabled = true;
@@ -454,14 +500,14 @@ export function createStageHost(options = {}) {
     onOpenPerfSettings: () => settingsPanel.toggleModal(),
     isKeepNativeTopBar: () => keepNativeTopBar,
     isHudPillVisible: () => showHudPill,
-    onOpenDiagnostics: () => renderDiagnosticsModal(ensureTelemetryAgent()),
+    onOpenDiagnostics: () => settingsPanel.openModal('tw'),
     getTelemetrySnapshot: getTelemetry,
   });
 
   function setLayoutMode(nextMode) {
     if (!VALID_LAYOUTS.has(nextMode)) return layoutMode;
     layoutMode = nextMode;
-    persistSetting('layoutMode', layoutMode);
+    persistAccountSettings({ layoutMode });
     applyBodyAttributes();
     hudLayer.syncUi();
     if (stageEnabled) {
@@ -483,9 +529,9 @@ export function createStageHost(options = {}) {
     }
   }
 
-  function enableStageMode() {
+  function enableStageMode({ persist = true } = {}) {
     stageEnabled = true;
-    persistSetting('enabled', true);
+    if (persist) persistAccountSettings({ enabled: true });
     applyBodyAttributes();
 
     canvasStage.enable();
@@ -503,14 +549,28 @@ export function createStageHost(options = {}) {
     return true;
   }
 
-  function disableStageMode({ reprintNativeChat = false } = {}) {
-    const hadUnloaded = (virtualHistory.getStats().unloadedCount ?? 0) > 0;
+  function keepUnsavedHistory() {
+    const id = tailWindow.getOutsideEditor();
+    if (id === null) return false;
+    const message = '第 ' + id + ' 楼还有草稿，超出酒馆原生加载范围。请先保存或取消编辑，再关闭超频。';
+    const toast = bridge.getWindow()?.toastr;
+    if (toast?.warning) toast.warning(message);
+    else console.warn(message);
+    virtualHistory.scrollToFloor(id);
+    hudLayer.syncUi();
+    settingsPanel.syncAll();
+    return true;
+  }
+
+  function disableStageMode({ reprintNativeChat = true, persist = true } = {}) {
+    if (reprintNativeChat && keepUnsavedHistory()) return true;
+    streamInterceptor.finishActiveStream().catch(console.warn);
     stageEnabled = false;
-    persistSetting('enabled', false);
+    if (persist) persistAccountSettings({ enabled: false });
 
     nativeDrawer.disable();
     virtualHistory.disable();
-    tailWindow.disable({ reprintNativeChat: reprintNativeChat && hadUnloaded });
+    tailWindow.disable({ reprintNativeChat });
     canvasStage.disable();
 
     applyBodyAttributes();
@@ -523,7 +583,7 @@ export function createStageHost(options = {}) {
 
   function toggleStageMode(forceState, opts = {}) {
     const target = typeof forceState === 'boolean' ? forceState : !stageEnabled;
-    return target ? enableStageMode() : disableStageMode(opts);
+    return target ? enableStageMode(opts) : disableStageMode(opts);
   }
 
   function bindGlobalStLifecycle() {
@@ -544,10 +604,12 @@ export function createStageHost(options = {}) {
     };
 
     subscribe(evTypes.CHAT_CHANGED, () => {
+      if (telemetryAgent) {
+        telemetryAgent.lastLifecycleReport = null;
+        telemetryAgent.resetLifecycle?.();
+      }
       virtualHistory.resetAll();
       if (stageEnabled) {
-        const res = tailWindow.pruneChatTail();
-        virtualHistory.setCutoffIndex(res.cutoffIndex);
         anchorScrollToBottom();
       }
       hudLayer.syncUi();
@@ -564,8 +626,7 @@ export function createStageHost(options = {}) {
     subscribe(evTypes.APP_READY, () => {
       settingsPanel.mountInlineExtensionSettings();
       if (stageEnabled) {
-        const res = tailWindow.pruneChatTail();
-        virtualHistory.setCutoffIndex(res.cutoffIndex);
+        tailWindow.pruneChatTail();
         anchorScrollToBottom();
         hudLayer.syncUi();
       }
@@ -605,23 +666,23 @@ export function createStageHost(options = {}) {
       if (typeof existingSaved.showHudPill === 'boolean') {
         showHudPill = existingSaved.showHudPill;
       }
-      if (typeof existingSaved.chipSelectionId === 'string') {
-        chipSelectionId = existingSaved.chipSelectionId;
-      }
-      if (existingSaved.perfTier && PERFORMANCE_TIERS[existingSaved.perfTier]) {
-        perfTier = existingSaved.perfTier;
-      }
-      if (existingSaved.perfConfig && typeof existingSaved.perfConfig === 'object') {
-        perfConfig = clampPerfConfig(existingSaved.perfConfig);
-      } else {
-        perfConfig = clampPerfConfig({
-          ...getTierPresetConfig(perfTier),
-          ...(existingSaved.tailSize !== undefined ? { tailSize: existingSaved.tailSize } : {}),
-          ...(typeof existingSaved.ambientAnimated === 'boolean' ? { ambientAnimated: existingSaved.ambientAnimated } : {}),
-        });
-      }
     } else if (options.initialThemeCompat === undefined && hardwareProfile?.sillyDroid?.activeTheme) {
       themeCompat = true;
+    }
+
+    const deviceSaved = readLocalPerfSettings();
+    if (deviceSaved) {
+      const resolved = resolveChipSelection(deviceSaved.chipSelectionId, hardwareProfile);
+      chipSelectionId = resolved.chipSelectionId;
+      autoHardwareTier = deviceSaved.autoHardwareTier === true && chipSelectionId === 'auto';
+      perfTier = PERFORMANCE_TIERS[deviceSaved.perfTier] ? deviceSaved.perfTier : resolved.recommendedTier;
+      perfConfig = deviceSaved.perfConfig && typeof deviceSaved.perfConfig === 'object'
+        ? clampPerfConfig(deviceSaved.perfConfig)
+        : getTierPresetConfig(perfTier);
+    }
+    if (autoHardwareTier) {
+      perfTier = resolveChipSelection('auto', hardwareProfile).recommendedTier;
+      perfConfig = getTierPresetConfig(perfTier);
     }
 
     const saved = readPersistedSettings();
@@ -655,6 +716,7 @@ export function createStageHost(options = {}) {
   }
 
   function destroy() {
+    if (keepUnsavedHistory()) return false;
     while (eventCleanups.length > 0) {
       const fn = eventCleanups.pop();
       try {
@@ -663,6 +725,7 @@ export function createStageHost(options = {}) {
         // Ignore
       }
     }
+    streamInterceptor.finishActiveStream().catch(console.warn);
     streamInterceptor.destroy();
     virtualHistory.destroy();
     tailWindow.uninstall();
@@ -732,7 +795,7 @@ export function createStageHost(options = {}) {
     resetAutoHardwareTier,
     updatePerformanceConfig,
     getPerformanceState,
-    openSettings: () => settingsPanel.openModal(),
+    openSettings: tab => settingsPanel.openModal(tab),
     closeSettings: () => settingsPanel.closeModal(),
 
     // Public Canvas Stage API (`window.STStageHost`)
@@ -744,6 +807,7 @@ export function createStageHost(options = {}) {
     setAmbientAnimation: (active) => {
       const st = canvasStage.setAmbientAnimation(active);
       perfConfig = clampPerfConfig({ ...perfConfig, ambientAnimated: st });
+      autoHardwareTier = false;
       persistAllSettings();
       settingsPanel.syncAll();
       return st;
@@ -754,6 +818,7 @@ export function createStageHost(options = {}) {
     setTailSize: (k) => {
       const nextK = tailWindow.setTailSize(k);
       perfConfig = clampPerfConfig({ ...perfConfig, tailSize: nextK });
+      autoHardwareTier = false;
       persistAllSettings();
       settingsPanel.syncAll();
       return nextK;
@@ -762,6 +827,7 @@ export function createStageHost(options = {}) {
     setOverscan: (n) => {
       const nextO = virtualHistory.setOverscan(n);
       perfConfig = clampPerfConfig({ ...perfConfig, overscan: nextO });
+      autoHardwareTier = false;
       persistAllSettings();
       settingsPanel.syncAll();
       return nextO;
@@ -780,7 +846,8 @@ export function createStageHost(options = {}) {
     // Telemetry, TW 6-Digit PIN Pairing, Real-Device Screenshot & A/B Thermal Benchmark
     getTelemetry,
     getTelemetryAgent: () => ensureTelemetryAgent(),
-    openDiagnostics: () => renderDiagnosticsModal(ensureTelemetryAgent()),
+    openDiagnostics: () => settingsPanel.openModal('tw'),
+    openLifecycle: () => settingsPanel.openModal('lifecycle'),
     exportDiagnosticBundle: () => ensureTelemetryAgent().exportDiagnosticBundle(),
     pairWithTwHub: (opts) => ensureTelemetryAgent().pairWithTwHub(opts),
     disconnectTwHub: () => ensureTelemetryAgent().disconnectTwHub(),

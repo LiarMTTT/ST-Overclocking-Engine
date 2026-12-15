@@ -8,6 +8,7 @@
 import { CHIP_CATALOG, PERFORMANCE_TIERS } from '../core/hardware-profiler.js';
 
 const TIER_ORDER = ['ultra', 'high', 'mobile', 'eco', 'potato'];
+const TIER_NAMES = { ultra: '高刷', high: '均衡', mobile: '移动', eco: '省电', potato: '轻量', custom: '自定义' };
 
 export function createSettingsPanel({
   bridge,
@@ -15,6 +16,7 @@ export function createSettingsPanel({
   getState,
   onToggleStageMode,
   onToggleHudPill,
+  onOpenDiagnostics,
   onSelectChipModel,
   onRedetectHardware,
   onSelectTier,
@@ -26,6 +28,8 @@ export function createSettingsPanel({
   let inlineBindings = null;
   let modalBindings = null;
   let retryTimer = null;
+  let dialogViews;
+  let previousFocus;
   const busUnsubs = [];
 
   function buildFormInstance(doc, isModal = false) {
@@ -43,7 +47,7 @@ export function createSettingsPanel({
     masterInfo.className = 'st-sp-master-info';
     const masterTitle = doc.createElement('strong');
     masterTitle.className = 'st-sp-sec-title';
-    masterTitle.textContent = '0. 超频引擎总开关（随时无损切回原版酒馆）';
+    masterTitle.textContent = '视口加速';
     const masterStats = doc.createElement('div');
     masterStats.className = 'st-sp-hw-line-sub';
     masterInfo.appendChild(masterTitle);
@@ -52,6 +56,8 @@ export function createSettingsPanel({
     const masterToggleBtn = doc.createElement('button');
     masterToggleBtn.type = 'button';
     masterToggleBtn.className = 'st-sp-btn st-sp-master-btn';
+    masterToggleBtn.setAttribute('role', 'switch');
+    masterToggleBtn.setAttribute('aria-label', '视口加速');
     masterToggleBtn.addEventListener('click', () => {
       onToggleStageMode?.();
       syncAll();
@@ -74,15 +80,27 @@ export function createSettingsPanel({
     hudPillTxt.className = 'st-sp-check-text';
     const hudPillMain = doc.createElement('span');
     hudPillMain.className = 'st-sp-check-title';
-    hudPillMain.textContent = '🎈 在顶栏下方显示迷你快捷开关胶囊 ([⚡ 超频 ON | ⚙])';
+    hudPillMain.textContent = '显示聊天快捷开关';
     const hudPillSub = doc.createElement('span');
     hudPillSub.className = 'st-sp-check-hint';
-    hudPillSub.textContent = '若希望聊天界面 100% 零悬浮物，可取消勾选，后续直接在顶栏「📦 扩展」此处开关即可。';
+    hudPillSub.textContent = '隐藏后可从酒馆扩展设置重新打开。';
     hudPillTxt.appendChild(hudPillMain);
     hudPillTxt.appendChild(hudPillSub);
     hudPillCbLabel.appendChild(hudPillCb);
     hudPillCbLabel.appendChild(hudPillTxt);
-    masterSec.appendChild(hudPillCbLabel);
+    if (!isModal) {
+      const shortcuts = doc.createElement('div');
+      shortcuts.className = 'oce-actions';
+      for (const [tab, label] of [['lifecycle', '前端体检'], ['tw', 'TW 互联']]) {
+        const button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'st-sp-btn';
+        button.textContent = label;
+        button.addEventListener('click', () => openModal(tab, button));
+        shortcuts.appendChild(button);
+      }
+      masterSec.appendChild(shortcuts);
+    }
 
     // --- Section 1: Hardware Chip Auto-Profiler ---
     const hwCard = doc.createElement('section');
@@ -93,12 +111,12 @@ export function createSettingsPanel({
 
     const hwTitle = doc.createElement('strong');
     hwTitle.className = 'st-sp-sec-title';
-    hwTitle.textContent = '1. 设备与芯片型号自动定档';
+    hwTitle.textContent = '当前设备';
 
     const redetectBtn = doc.createElement('button');
     redetectBtn.type = 'button';
     redetectBtn.className = 'st-sp-btn st-sp-btn-sm';
-    redetectBtn.textContent = '🔄 重新自动识别';
+    redetectBtn.textContent = '重新识别';
     redetectBtn.addEventListener('click', () => {
       onRedetectHardware?.();
       syncAll();
@@ -123,7 +141,7 @@ export function createSettingsPanel({
     chipRow.className = 'st-sp-field-row';
     const chipLabel = doc.createElement('span');
     chipLabel.className = 'st-sp-field-label';
-    chipLabel.textContent = '设备芯片型号（自动 / 手动校准）：';
+    chipLabel.textContent = '芯片选择';
 
     const chipSelect = doc.createElement('select');
     chipSelect.className = 'st-sp-select';
@@ -133,7 +151,7 @@ export function createSettingsPanel({
       if (item.id === 'auto') {
         const opt = doc.createElement('option');
         opt.value = item.id;
-        opt.textContent = item.label;
+        opt.textContent = '自动识别';
         chipSelect.appendChild(opt);
         continue;
       }
@@ -168,7 +186,7 @@ export function createSettingsPanel({
     tierHeader.className = 'st-sp-sec-header';
     const tierTitle = doc.createElement('strong');
     tierTitle.className = 'st-sp-sec-title';
-    tierTitle.textContent = '2. 性能花销与帧率挡位';
+    tierTitle.textContent = '性能档位';
     const activeTierBadge = doc.createElement('span');
     activeTierBadge.className = 'st-sp-badge';
     tierHeader.appendChild(tierTitle);
@@ -187,11 +205,11 @@ export function createSettingsPanel({
 
       const tName = doc.createElement('span');
       tName.className = 'st-sp-tier-name';
-      tName.textContent = def.label;
+      tName.textContent = TIER_NAMES[tid];
 
       const tMeta = doc.createElement('span');
       tMeta.className = 'st-sp-tier-meta';
-      tMeta.textContent = `上限 ${def.fpsCap}FPS · 流式 ${def.streamHz}Hz · K=${def.tailSize} · DPR ${def.dprCap}`;
+      tMeta.textContent = `${def.fpsCap} fps`;
 
       btn.appendChild(tName);
       btn.appendChild(tMeta);
@@ -211,13 +229,13 @@ export function createSettingsPanel({
     tierSec.appendChild(tierDesc);
 
     // --- Section 3: SillyTavern Theme & Beautification Compatibility ---
-    const themeSec = doc.createElement('section');
-    themeSec.className = 'st-sp-section';
+    const themeSec = doc.createElement('details');
+    themeSec.className = 'st-sp-section oce-disclosure';
 
-    const themeTitle = doc.createElement('strong');
-    themeTitle.className = 'st-sp-sec-title';
-    themeTitle.textContent = '3. 酒馆美化与第三方主题兼容';
+    const themeTitle = doc.createElement('summary');
+    themeTitle.textContent = '外观与快捷开关';
     themeSec.appendChild(themeTitle);
+    themeSec.appendChild(hudPillCbLabel);
 
     const makeCheckboxRow = (labelText, hintText, onChange) => {
       const row = doc.createElement('label');
@@ -248,14 +266,12 @@ export function createSettingsPanel({
     };
 
     const themeCompatRow = makeCheckboxRow(
-      '🎨 开启酒馆主题 / 背景图 / 自定义 CSS 美化兼容模式',
-      '保留 #bg1/#bg_custom 背景图，不强刷深蓝底色，消息框与虚拟历史卡自动继承当前酒馆主题配色与字体（--SmartTheme*）。',
+      '沿用酒馆主题', '保留原有背景、字体和聊天配色。',
       (checked) => onUpdateThemeCompat?.({ themeCompat: checked }),
     );
 
     const keepTopBarRow = makeCheckboxRow(
-      '📌 保留酒馆原版顶部设置栏位置（兼容 MovingUI 与顶栏美化皮肤）',
-      '开启后顶栏停留在原位，不再收纳进右侧滑出抽屉。',
+      '保留原生顶栏', '关闭后可从侧边抽屉访问酒馆工具。',
       (checked) => onUpdateThemeCompat?.({ keepNativeTopBar: checked }),
     );
 
@@ -263,12 +279,12 @@ export function createSettingsPanel({
     backdropRow.className = 'st-sp-field-row';
     const backdropLabel = doc.createElement('span');
     backdropLabel.className = 'st-sp-field-label';
-    backdropLabel.textContent = '毛玻璃模糊效果（backdrop-filter）：';
+    backdropLabel.textContent = '顶栏与输入框';
     const backdropSelect = doc.createElement('select');
     backdropSelect.className = 'st-sp-select';
     for (const optDef of [
-      { v: 'keep', t: '✨ 保留酒馆原版输入框与顶栏毛玻璃（默认推荐：防文字重叠、100%原版质感）' },
-      { v: 'strip', t: '⚡ 剥离毛玻璃并改用不透明底色（仅极低配/云桌面极限省 GPU 时开启）' },
+      { v: 'keep', t: '保留毛玻璃效果' },
+      { v: 'strip', t: '使用实色背景' },
     ]) {
       const o = doc.createElement('option');
       o.value = optDef.v;
@@ -287,12 +303,10 @@ export function createSettingsPanel({
     themeSec.appendChild(backdropRow);
 
     // --- Section 4: Manual Fine-Grained Performance Controls ---
-    const customSec = doc.createElement('section');
-    customSec.className = 'st-sp-section';
-
-    const customTitle = doc.createElement('strong');
-    customTitle.className = 'st-sp-sec-title';
-    customTitle.textContent = '4. 手动细调性能开销参数（改动任意项自动切为自定义档）';
+    const customSec = doc.createElement('details');
+    customSec.className = 'st-sp-section oce-disclosure';
+    const customTitle = doc.createElement('summary');
+    customTitle.textContent = '精细调校';
     customSec.appendChild(customTitle);
 
     const makeSliderRow = ({ label, min, max, step, unit, key }) => {
@@ -312,6 +326,7 @@ export function createSettingsPanel({
       const input = doc.createElement('input');
       input.type = 'range';
       input.className = 'st-sp-range';
+      input.setAttribute('aria-label', label);
       input.setAttribute('min', String(min));
       input.setAttribute('max', String(max));
       input.setAttribute('step', String(step));
@@ -329,39 +344,36 @@ export function createSettingsPanel({
     };
 
     const fpsSlider = makeSliderRow({
-      label: '舞台渲染帧率上限 (FPS Cap)',
-      min: 15, max: 144, step: 5, unit: ' FPS', key: 'fpsCap',
+      label: '画布帧率上限',
+      min: 15, max: 144, step: 1, unit: ' fps', key: 'fpsCap',
     });
     const streamSlider = makeSliderRow({
-      label: 'AI 流式吐字刷新频率 (移动端降频极省电)',
-      min: 10, max: 60, step: 2, unit: ' Hz', key: 'streamHz',
+      label: '流式回复刷新率',
+      min: 10, max: 60, step: 1, unit: ' Hz', key: 'streamHz',
     });
     const tailSlider = makeSliderRow({
-      label: '屏幕视口活跃渲染楼层数 (Active Window)',
+      label: '视口目标楼层数',
       min: 2, max: 20, step: 1, unit: ' 层', key: 'tailSize',
     });
     const overscanSlider = makeSliderRow({
-      label: '视口上下冻结保形缓冲层数 (Frozen Buffer)',
-      min: 1, max: 6, step: 1, unit: ' 层', key: 'overscan',
+      label: '上下缓冲楼层数',
+      min: 1, max: 10, step: 1, unit: ' 层', key: 'overscan',
     });
     const dprSlider = makeSliderRow({
-      label: '高清屏画布像素倍率上限 (DPR Cap)',
+      label: '画布像素倍率上限',
       min: 1.0, max: 2.0, step: 0.25, unit: 'x', key: 'dprCap',
     });
 
     const canvasRow = makeCheckboxRow(
-      '🖼️ 启用底层 Canvas 全屏舞台画布',
-      '关闭后底层画布完全零开销休眠（省电档或开启主题背景兼容时可关闭）。',
+      '启用舞台画布', '用于宽屏和剧场布局。',
       (checked) => onUpdatePerfConfig?.({ canvasEnabled: checked }),
     );
     const ambientRow = makeCheckboxRow(
-      '✨ 开启画布动态氛围粒子（需启用底层画布）',
-      '默认关闭以保持空闲 0% GPU 占用。',
+      '动态粒子', '启用舞台画布后生效。',
       (checked) => onUpdatePerfConfig?.({ ambientAnimated: checked }),
     );
     const motionRow = makeCheckboxRow(
-      '🔋 精简界面过渡与脉冲动画（省电/防晕）',
-      '关闭抽屉滑动与流式指示灯呼吸动画，降低低端机合成开销。',
+      '减少动态效果', '精简抽屉和流式提示的动画。',
       (checked) => onUpdatePerfConfig?.({ reduceMotion: checked }),
     );
 
@@ -370,14 +382,14 @@ export function createSettingsPanel({
     customSec.appendChild(motionRow.row);
 
     wrap.appendChild(masterSec);
-    wrap.appendChild(hwCard);
     wrap.appendChild(tierSec);
-    wrap.appendChild(themeSec);
+    wrap.appendChild(hwCard);
     wrap.appendChild(customSec);
+    wrap.appendChild(themeSec);
 
     return {
       root: wrap,
-      masterToggleBtn,
+      masterTitle, masterToggleBtn,
       masterStats,
       hudPillCb,
       hwChipLine,
@@ -408,34 +420,37 @@ export function createSettingsPanel({
     const tierDef = PERFORMANCE_TIERS[tierId] || PERFORMANCE_TIERS.custom;
 
     const isEnabled = state.stageEnabled !== false;
-    b.masterToggleBtn.textContent = isEnabled ? '🟢 超频运行中 · 点击切回原版' : '⚪ 当前为原版 · 点击启动超频';
+    b.masterTitle.textContent = isEnabled ? '视口加速已开启' : '正在使用原生渲染';
+    b.masterToggleBtn.setAttribute('aria-checked', String(isEnabled));
     b.masterToggleBtn.classList.toggle('is-active', isEnabled);
     const vp = state.viewport || {};
     b.masterStats.textContent = isEnabled
-      ? `当前状态：100% 原版 UI 视口动态调度中（活跃渲染 ${vp.activeCount ?? 0} 层 · 冻结保形 ${vp.frozenCount ?? 0} 层 · 等高卸载释放 ${vp.unloadedCount ?? 0} 层）`
-      : '当前状态：已切回原版酒馆全量 DOM 模式（点击右侧按钮即可恢复视口动态超频）。';
+      ? `活动 ${vp.activeCount ?? 0} 楼 · 缓冲 ${vp.frozenCount ?? 0} 楼 · 已卸载 ${vp.unloadedCount ?? 0} 楼`
+      : '开启后，远处楼层将按需加载。';
     b.hudPillCb.checked = state.showHudPill !== false;
 
     const memPart = hw.memoryGb > 0 ? ` · ${hw.memoryGb}GB 内存` : '';
     const sd = hw.sillyDroid;
     const sdBattPart = (sd?.detected && sd.batteryPercent !== null)
-      ? ` · 电量 ${sd.batteryPercent}%${sd.isCharging ? '⚡' : ''}`
+      ? ` · 电量 ${sd.batteryPercent}%${sd.isCharging ? ' 充电中' : ''}`
       : '';
     const sdThemePart = (sd?.detected && sd.activeTheme)
       ? ` · 宿主主题 ${sd.activeTheme}`
       : '';
-    b.hwChipLine.textContent = `${hw.deviceCategoryLabel || '设备'} ｜ 识别芯片：${state.effectiveChipLabel || hw.chipModel || '未知'} (${hw.cores || 4} 线程${memPart}${sdBattPart}${sdThemePart})`;
-    b.hwReasonLine.textContent = state.chipReason || hw.reason || '';
+    b.hwChipLine.textContent = state.effectiveChipLabel || hw.chipModel || '设备型号未知';
+    b.hwReasonLine.textContent = `${hw.cores ? hw.cores + ' 线程' : '硬件信息有限'}${memPart}${sdBattPart}${sdThemePart}`;
+    b.hwReasonLine.title = state.chipReason || hw.reason || '';
 
     if (b.chipSelect.value !== (state.chipSelectionId || 'auto')) {
       b.chipSelect.value = state.chipSelectionId || 'auto';
     }
 
-    b.activeTierBadge.textContent = `当前：${tierDef.label}`;
+    b.activeTierBadge.textContent = (state.autoHardwareTier ? '自动 · ' : '') + TIER_NAMES[tierDef.id];
     for (const [tid, btn] of b.tierButtons.entries()) {
       btn.classList.toggle('is-selected', tid === tierId);
+      btn.setAttribute('aria-pressed', String(tid === tierId));
     }
-    b.tierDesc.textContent = tierDef.description || '';
+    b.tierDesc.textContent = `流式 ${cfg.streamHz} Hz · 目标 ${cfg.tailSize} 楼 · 上下各缓冲 ${cfg.overscan} 楼 · 画布 ${cfg.dprCap}×`;
 
     b.themeCompatCb.checked = Boolean(state.themeCompat);
     b.keepTopBarCb.checked = Boolean(state.keepNativeTopBar);
@@ -489,7 +504,7 @@ export function createSettingsPanel({
     header.className = 'inline-drawer-toggle inline-drawer-header st-sp-drawer-header';
 
     const titleBold = doc.createElement('b');
-    titleBold.textContent = '⚡ 酒馆超频引擎 (ST-Overclocking Engine) · 芯片性能与美化兼容';
+    titleBold.textContent = 'OCE · 酒馆超频引擎';
 
     const icon = doc.createElement('div');
     icon.className = 'inline-drawer-icon fa-solid fa-circle-chevron-down down';
@@ -521,67 +536,153 @@ export function createSettingsPanel({
     return drawer;
   }
 
-  function openModal() {
+  function openModal(initialTab = 'settings', drawerButton = null) {
     const doc = bridge.getDocument();
-    if (!doc || !doc.body) return null;
-
-    if (!modalOverlayEl || !modalOverlayEl.isConnected) {
-      const existing = doc.getElementById('st-stage-settings-modal');
-      if (existing) existing.remove();
-
-      const overlay = doc.createElement('div');
-      overlay.id = 'st-stage-settings-modal';
-      overlay.className = 'st-sp-modal-overlay';
-      overlay.addEventListener('click', (ev) => {
-        if (ev.target === overlay) closeModal();
-      });
-
-      const dialog = doc.createElement('div');
-      dialog.className = 'st-sp-modal-dialog';
-      dialog.setAttribute('role', 'dialog');
-      dialog.setAttribute('aria-label', '酒馆超频引擎 (ST-Overclocking Engine) 芯片性能与美化兼容设置');
-
-      const topBar = doc.createElement('div');
-      topBar.className = 'st-sp-modal-topbar';
-
-      const heading = doc.createElement('strong');
-      heading.textContent = '⚡ 酒馆超频引擎 (ST-Overclocking Engine) · 芯片定档 & 美化兼容';
-
-      const closeBtn = doc.createElement('button');
-      closeBtn.type = 'button';
-      closeBtn.className = 'st-sp-modal-close';
-      closeBtn.textContent = '✕ 关闭';
-      closeBtn.addEventListener('click', () => closeModal());
-
-      topBar.appendChild(heading);
-      topBar.appendChild(closeBtn);
-
-      const bodyWrap = doc.createElement('div');
-      bodyWrap.className = 'st-sp-modal-body';
-      modalBindings = buildFormInstance(doc, true);
-      bodyWrap.appendChild(modalBindings.root);
-
-      dialog.appendChild(topBar);
-      dialog.appendChild(bodyWrap);
-      overlay.appendChild(dialog);
-      doc.body.appendChild(overlay);
-      modalOverlayEl = overlay;
+    if (!doc?.body) return null;
+    if (modalOverlayEl?.isConnected && !modalOverlayEl.hidden) {
+      dialogViews.show(initialTab);
+      return modalOverlayEl;
     }
-
-    modalOverlayEl.hidden = false;
+    previousFocus = drawerButton || doc.activeElement;
+    const overlay = doc.createElement('div');
+    overlay.id = 'st-stage-settings-modal';
+    overlay.className = 'st-sp-modal-overlay';
+    if (drawerButton) {
+      // ST closes unpinned drawers on outside touchstart/mousedown. A dialog
+      // opened from this drawer should return to it after a normal close.
+      for (const type of ['touchstart', 'mousedown']) {
+        overlay.addEventListener(type, ev => ev.stopPropagation(), { passive: true });
+      }
+    }
+    const dialog = doc.createElement('div');
+    dialog.className = 'st-sp-modal-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.tabIndex = -1;
+    dialog.setAttribute('aria-label', '酒馆超频引擎');
+    const topBar = doc.createElement('header');
+    topBar.className = 'st-sp-modal-topbar';
+    const brand = doc.createElement('div');
+    brand.className = 'oce-brand';
+    brand.innerHTML = '<i class="fa-solid fa-bolt" aria-hidden="true"></i><strong>酒馆超频引擎</strong><span>OCE</span>';
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'st-sp-modal-close';
+    closeBtn.setAttribute('data-act', 'close');
+    closeBtn.setAttribute('aria-label', '关闭面板');
+    closeBtn.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+    closeBtn.addEventListener('click', closeModal);
+    topBar.appendChild(brand);
+    topBar.appendChild(closeBtn);
+    const nav = doc.createElement('nav');
+    nav.className = 'oce-nav';
+    nav.setAttribute('aria-label', '管理面板');
+    const buttons = new Map();
+    const body = doc.createElement('div');
+    body.className = 'st-sp-modal-body';
+    modalBindings = buildFormInstance(doc, true);
+    body.appendChild(modalBindings.root);
+    const diagnostic = doc.createElement('div');
+    diagnostic.id = 'st-stage-telemetry-modal';
+    body.appendChild(diagnostic);
+    const returnButton = doc.createElement('button');
+    returnButton.type = 'button';
+    returnButton.className = 'oce-return-life';
+    returnButton.hidden = true;
+    returnButton.setAttribute('aria-live', 'polite');
+    returnButton.addEventListener('click', () => show('lifecycle'));
+    overlay.appendChild(returnButton);
+    function minimize() {
+      // Interactive sampling is the one action that needs the chat uncovered.
+      const drawer = drawerButton?.closest?.('.drawer-content.openDrawer:not(.pinnedOpen)');
+      drawer?.closest('.drawer')?.querySelector('.drawer-toggle .drawer-icon')?.click();
+      dialog.hidden = true;
+      overlay.classList.add('is-sampling');
+      returnButton.hidden = false;
+      returnButton.textContent = '5 秒采样中 · 返回体检';
+      returnButton.focus?.({ preventScroll: true });
+      return text => {
+        if (returnButton.hidden) return;
+        returnButton.textContent = text;
+        returnButton.classList.add('is-done');
+      };
+    }
+    let views;
+    function show(tab) {
+      returnButton.hidden = true;
+      returnButton.classList.remove('is-done');
+      dialog.hidden = false;
+      overlay.classList.remove('is-sampling');
+      if (!buttons.has(tab)) tab = 'settings';
+      modalBindings.root.hidden = tab !== 'settings';
+      diagnostic.hidden = tab === 'settings';
+      if (!diagnostic.hidden) {
+        views ??= onOpenDiagnostics?.({ container: diagnostic, show, close: closeModal, minimize });
+        views?.show(tab);
+      }
+      for (const [key, button] of buttons) {
+        button.setAttribute('aria-pressed', String(tab === key));
+      }
+      body.scrollTop = 0;
+      // Enter the dialog without drawing a keyboard focus ring on pointer open.
+      if (!dialog.contains?.(doc.activeElement)) dialog.focus?.({ preventScroll: true });
+    }
+    for (const [key, title, icon] of [
+      ['settings', '性能设置', 'sliders'], ['lifecycle', '前端体检', 'wave-square'], ['tw', 'TW 互联', 'link'],
+    ]) {
+      const button = doc.createElement('button');
+      button.type = 'button';
+      button.setAttribute('data-act', key);
+      button.innerHTML = '<i class="fa-solid fa-' + icon + '" aria-hidden="true"></i>' + title;
+      button.addEventListener('click', () => show(key));
+      buttons.set(key, button);
+      nav.appendChild(button);
+    }
+    dialogViews = { show, dispose: () => views?.dispose() };
+    dialog.appendChild(topBar);
+    dialog.appendChild(nav);
+    dialog.appendChild(body);
+    overlay.appendChild(dialog);
+    overlay.addEventListener('click', ev => { if (ev.target === overlay) closeModal(); });
+    overlay.addEventListener('keydown', ev => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeModal();
+      } else if (ev.key === 'Tab' && !dialog.hidden) {
+        const focusable = Array.from(dialog.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, a[href]'))
+          .filter(el => el.getClientRects().length);
+        const first = focusable[0], last = focusable.at(-1);
+        if (ev.shiftKey && doc.activeElement === first) { ev.preventDefault(); last?.focus(); }
+        else if (!ev.shiftKey && doc.activeElement === last) { ev.preventDefault(); first?.focus(); }
+      }
+    });
+    doc.body.appendChild(overlay);
+    modalOverlayEl = overlay;
     syncAll();
-    return modalOverlayEl;
+    show(initialTab);
+    return overlay;
   }
 
   function closeModal() {
-    if (modalOverlayEl) {
-      modalOverlayEl.hidden = true;
-    }
+    if (!modalOverlayEl) return false;
+    dialogViews?.dispose();
+    dialogViews = null;
+    modalOverlayEl.hidden = true;
+    modalOverlayEl.remove();
+    modalOverlayEl = null;
+    modalBindings = null;
+    previousFocus?.focus?.({ preventScroll: true });
+    previousFocus = null;
     return false;
   }
 
   function toggleModal() {
     if (modalOverlayEl && !modalOverlayEl.hidden) {
+      if (modalOverlayEl.classList.contains('is-sampling')) {
+        dialogViews.show('lifecycle');
+        return true;
+      }
       return closeModal();
     }
     openModal();
@@ -608,6 +709,7 @@ export function createSettingsPanel({
   }
 
   function destroy() {
+    closeModal();
     if (retryTimer !== null) {
       clearTimeout(retryTimer);
       retryTimer = null;

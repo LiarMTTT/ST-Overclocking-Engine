@@ -278,70 +278,54 @@ export async function runAutomatedAbComparison({
     || doc?.querySelector?.('body > #sheld > #chat')
     || doc?.getElementById?.('chat')
     || null;
-  const expectedTotalFloors = Number(host?.getTelemetry?.()?.virtualTotalCount) || 0;
+  const initialScrollTop = chatEl?.scrollTop;
+  const initialTail = host.bridge?.getChat?.()?.at(-1);
 
-  // Phase 1: OCE Enabled (measure window activation latency + bottom scroll sweep)
-  const oceMountT0 = nowMs();
-  if (!host.isStageModeEnabled()) {
-    host.enableStageMode();
-    await settle(120);
-  }
-  const oceMountLatencyMs = Math.round((nowMs() - oceMountT0) * 10) / 10;
-  if (chatEl && (chatEl.scrollHeight || 0) > (chatEl.clientHeight || 0)) {
-    chatEl.scrollTop = chatEl.scrollHeight;
-    await settle(180);
-  }
-
-  const oceOnMetrics = await measureRuntimePhase({
-    label: 'OCE 超频开启',
-    win,
-    doc,
-    host,
-    durationMs: phaseDurationMs,
-    runScrollSweep: true,
-  });
-  oceOnMetrics.chatMountBlockingMs = oceMountLatencyMs;
-  const screenshotOceOn = typeof captureScreenshotFn === 'function'
-    ? await captureScreenshotFn({ windowObj: win, documentObj: doc, redactChatText })
-    : null;
-
-  // Phase 2: Stock Native SillyTavern (OCE Disabled) — wait for full printMessages() rebuild & scroll to identical bottom region!
-  const nativeRebuildT0 = nowMs();
-  host.disableStageMode({ reprintNativeChat: true });
-  if (chatEl && expectedTotalFloors > 10) {
-    const waitDeadline = Date.now() + 25000;
-    while (Date.now() < waitDeadline) {
-      const curMes = chatEl.querySelectorAll ? chatEl.querySelectorAll(':scope > .mes, .mes').length : 0;
-      if (curMes >= expectedTotalFloors) break;
-      await settle(80);
+  async function measureMode(enabled) {
+    let switchMs = null;
+    if (host.isStageModeEnabled() !== enabled) {
+      const start = nowMs();
+      if (enabled) host.enableStageMode({ persist: false });
+      else host.disableStageMode({ reprintNativeChat: true, persist: false });
+      if (host.isStageModeEnabled() !== enabled) {
+        throw new Error('无法切换加速状态，请先保存或取消正在编辑的楼层。');
+      }
+      // OCE restores ST's configured native window synchronously. Waiting for
+      // the entire chat here would time out whenever chat_truncation is active.
+      switchMs = Math.round((nowMs() - start) * 10) / 10;
+      await settle(150);
     }
-  } else {
-    await settle(250);
-  }
-  const nativeRebuildMs = Math.round((nowMs() - nativeRebuildT0) * 10) / 10;
-  if (chatEl && (chatEl.scrollHeight || 0) > (chatEl.clientHeight || 0)) {
-    chatEl.scrollTop = chatEl.scrollHeight;
-    await settle(350);
+    if (chatEl && chatEl.scrollHeight > chatEl.clientHeight) {
+      chatEl.scrollTop = chatEl.scrollHeight;
+      await settle(200);
+    }
+    const metrics = await measureRuntimePhase({
+      label: enabled ? 'OCE 超频开启' : '原版酒馆 (OCE 关闭)',
+      win, doc, host, durationMs: phaseDurationMs, runScrollSweep: true,
+    });
+    metrics.chatMountBlockingMs = switchMs;
+    const screenshot = typeof captureScreenshotFn === 'function'
+      ? await captureScreenshotFn({ windowObj: win, documentObj: doc, redactChatText })
+      : null;
+    return { metrics, screenshot };
   }
 
-  const nativeOffMetrics = await measureRuntimePhase({
-    label: '原版酒馆 (OCE 关闭)',
-    win,
-    doc,
-    host,
-    durationMs: phaseDurationMs,
-    runScrollSweep: true,
-  });
-  nativeOffMetrics.chatMountBlockingMs = nativeRebuildMs;
-  const screenshotNativeOff = typeof captureScreenshotFn === 'function'
-    ? await captureScreenshotFn({ windowObj: win, documentObj: doc, redactChatText })
-    : null;
-
-  // Restore user's original state
-  if (wasEnabledInitially) {
-    host.enableStageMode();
-    await settle(200);
+  let on, off;
+  try {
+    on = await measureMode(true);
+    off = await measureMode(false);
+  } finally {
+    if (host.isStageModeEnabled() !== wasEnabledInitially) {
+      if (wasEnabledInitially) host.enableStageMode({ persist: false });
+      else host.disableStageMode({ reprintNativeChat: true, persist: false });
+      await settle(200);
+    }
+    if (chatEl && initialScrollTop != null && host.bridge?.getChat?.()?.at(-1) === initialTail) {
+      chatEl.scrollTop = initialScrollTop;
+    }
   }
+  const { metrics: oceOnMetrics, screenshot: screenshotOceOn } = on;
+  const { metrics: nativeOffMetrics, screenshot: screenshotNativeOff } = off;
 
   const hw = host.getHardwareProfile?.() || {};
   const deltas = {
@@ -365,7 +349,7 @@ export async function runAutomatedAbComparison({
     ``,
     `| 监控指标 | 原版酒馆 (OCE 关闭) | 超频引擎 (OCE 开启) | 改善幅度 |`,
     `| :--- | :---: | :---: | :---: |`,
-    `| 存档全量装载/重排耗时 | ${nativeOffMetrics.chatMountBlockingMs ?? '--'} ms | **${oceOnMetrics.chatMountBlockingMs ?? '--'} ms** | **${pctDelta(nativeOffMetrics.chatMountBlockingMs, oceOnMetrics.chatMountBlockingMs) != null ? fmtPct(pctDelta(nativeOffMetrics.chatMountBlockingMs, oceOnMetrics.chatMountBlockingMs)) : '瞬时秒开'}** |`,
+    `| 切换同步耗时 | ${nativeOffMetrics.chatMountBlockingMs ?? '--'} ms | ${oceOnMetrics.chatMountBlockingMs ?? '--'} ms | -- |`,
     `| 页面总 DOM 节点数 | ${nativeOffMetrics.totalDomNodes} | **${oceOnMetrics.totalDomNodes}** | **${fmtPct(deltas.domNodesDeltaPct)}** |`,
     `| #chat 驻留楼层数 (.mes) | ${nativeOffMetrics.domMesCount} | **${oceOnMetrics.domMesCount}** (冻结 ${oceOnMetrics.frozenMesCount} / 卸载 ${oceOnMetrics.unloadedMesCount}) | **${fmtPct(deltas.mesDomDeltaPct)}** |`,
     `| 存活前端 Iframe 沙箱数 | ${nativeOffMetrics.liveIframes} | **${oceOnMetrics.liveIframes}** | **${fmtPct(deltas.liveIframesDeltaPct)}** |`,

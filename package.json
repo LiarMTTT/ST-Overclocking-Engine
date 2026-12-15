@@ -1,9 +1,9 @@
 {
   "name": "st-overclocking-engine",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "ST-Overclocking Engine (酒馆超频引擎) — Zero-Core-Patch Rendering Host, PC/Mobile/SillyDroid Chip Auto-Tiering & Theme-Compatible Virtual Stage for SillyTavern",
   "type": "module",
   "scripts": {
-    "test": "node test/self-test.js && node test/test-lan-telemetry.mjs"
+    "test": "node test/self-test.js && node test/stream-regression.js && node test/device-regression.js && node test/lifecycle-regression.js && node test/test-lan-telemetry.mjs"
   }
 }

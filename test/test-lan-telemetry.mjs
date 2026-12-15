@@ -30,6 +30,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /**
  * Minimal zero-dependency Express-compatible Router mock matching SillyTavern's src/plugin-loader.js
@@ -100,6 +101,10 @@ function createSimulatedBrowserEnv() {
       child.parentElement = this;
       this.children.push(child);
       return child;
+    }
+    replaceChildren(...children) {
+      for (const child of [...this.children]) child.remove();
+      for (const child of children) this.appendChild(child);
     }
     remove() {
       if (!this.parentElement) return;
@@ -353,7 +358,95 @@ function openSseClient(url) {
   });
 }
 
+async function testConsoleChannel() {
+  const b = createSimulatedBrowserEnv();
+  const extra = b.doc.createElement('div');
+  extra.className = 'mes';
+  b.doc.body.appendChild(extra);
+  extra.appendChild(b.doc.createElement('iframe'));
+  const requests = [];
+  let commands = 0;
+  let nextFrame;
+  const agent = createTelemetryAgent({
+    windowObj: b.win, documentObj: b.doc, consoleObj: b.mockConsole, flushIntervalMs: 0,
+    requestAnimationFrameFn: handler => { nextFrame = handler; return 1; },
+    cancelAnimationFrameFn() {},
+    fetchFn: async (url, options) => {
+      requests.push({ url, options });
+      return { ok: true, json: async () => ({
+        ok: true, service: 'tw-oce-hub', statsOnly: true, commands: [{ type: 'ignored' }],
+      }) };
+    },
+  });
+  agent.executeRemoteCommand = () => { commands++; };
+  try {
+    assert.equal(agent.perfMetrics.fps, null);
+    for (let i = 0; i <= 144; i++) nextFrame(i * 1000 / 144);
+    assert.equal(agent.perfMetrics.fps, 144);
+    b.doc.emit('visibilitychange');
+    assert.equal(agent.perfMetrics.fps, null);
+    nextFrame(5000);
+    assert.equal(agent.perfMetrics.frameDropCount, 0);
+    assert.equal(b.iframeWin42.listenerCount('error'), 1);
+    b.iframe42.emit('load');
+    assert.equal(b.iframeWin42.listenerCount('error'), 1);
+    const capturedWarn = b.mockConsole.warn;
+    const companionWarn = b.mockConsole.warn = (...args) => capturedWarn(...args);
+    agent.stop();
+    assert.equal(b.mockConsole.warn, companionWarn, 'Leave other extensions in place on stop');
+    const size = agent.logs.length;
+    b.mockConsole.warn('after-stop');
+    assert.equal(agent.logs.length, size);
+    assert.equal(b.iframeWin42.listenerCount('error'), 0);
+    assert.equal(b.iframe42.listenerCount('load'), 0);
+    agent.start();
+    b.mockConsole.warn('after-restart');
+    assert.equal(agent.logs.filter(entry => entry.message === 'after-restart').length, 1);
+    assert.equal(b.iframeWin42.listenerCount('error'), 1);
+    agent.recordEvent({ level: 'INFO', category: 'PERF', message: 'private-fixture' });
+    agent.recordEvent({ level: 'ERROR', category: 'IFRAME', message: 'check-local-only' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests.length, 0);
+    const pending = agent.flush();
+    const pairing = agent._finalizeTwHubConnection('127.0.0.1', 18920, 'http://127.0.0.1:18920', '123456', true);
+    assert.equal((await pending).cancelled, true);
+    assert.equal((await pairing).ok, true);
+    assert.equal(requests.length, 1);
+    agent.disconnectTwHub();
+    assert.equal((await agent.pairWithTwHub({ pin: '123456', requireStatsOnly: true })).ok, true);
+    agent.recordEvent({ level: 'ERROR', category: 'IFRAME', message: 'private-fixture' });
+    assert.deepEqual(await agent.uploadDiagnosticArtifact('test', {}), []);
+    await agent.flush();
+    assert.equal(commands, 0);
+    assert.equal(requests.length, 4);
+    for (const { url, options } of requests) {
+      assert.equal(options.redirect, 'error');
+      if (!options.body) continue;
+      const data = JSON.parse(options.body);
+      assert.deepEqual(Object.keys(data), ['perfMetrics']);
+      assert.ok(Object.values(data.perfMetrics).every(Number.isFinite));
+      assert.equal(data.perfMetrics.domMesCount, 1);
+      assert.equal(data.perfMetrics.activeIframes, 1);
+      assert.equal(options.body.includes('private-fixture'), false);
+    }
+    agent.disconnectTwHub();
+    const cancel = new AbortController();
+    agent.fetchFn = async (url, options) => {
+      if (options.method === 'GET') return { ok: true, json: async () => ({ ok: true, service: 'tw-oce-hub', statsOnly: true }) };
+      cancel.abort();
+      return { ok: true, json: async () => ({ ok: true }) };
+    };
+    await assert.rejects(agent.pairWithTwHub({ pin: '123456', signal: cancel.signal }), /取消配对/);
+    assert.equal(agent.twHub.connected, false);
+  } finally {
+    agent.destroy();
+    assert.equal(b.iframeWin42.listenerCount('unhandledrejection'), 0);
+  }
+}
+
 async function runTests() {
+  await testConsoleChannel();
+  console.log('▶ Numeric-only TW window, live floor count, refresh rate, cleanup and cancelled pairing passed.');
   console.log('=== [1/7] Verifying Server Plugin Contract & Privacy Sanitizer ===');
   assert.equal(pluginInfo.id, 'st-stage-host');
   assert.equal(typeof pluginInfo.name, 'string');
@@ -416,7 +509,7 @@ async function runTests() {
   });
   offlineAgent.recordEvent({ level: 'WARN', category: 'PERF', message: 'Offline test event sk-offlinekey1234567890abcd' });
   const offlineModal = await renderDiagnosticsModal(offlineAgent, { documentObj: browser.doc });
-  assert.ok(offlineModal.children[0].innerHTML.includes('纯前端离线诊断模式'), 'Offline fallback banner rendered');
+  assert.ok(offlineModal.children[0].children[0].innerHTML.includes('纯前端离线诊断模式'), 'Offline fallback banner rendered');
   const offlineBundle = offlineAgent.exportDiagnosticBundle();
   assert.equal(offlineBundle.schemaVersion, 1);
   assert.ok(!JSON.stringify(offlineBundle).includes('sk-offlinekey1234567890abcd'));
@@ -491,7 +584,7 @@ async function runTests() {
 
   // Also verify HUD modal displays active LAN pairing URLs when Server Plugin LAN is ON
   const onlineModal = await renderDiagnosticsModal(agent, { documentObj: browser.doc });
-  assert.ok(onlineModal.children[0].innerHTML.includes(pairingToken), 'HUD modal displays active 6-char pairing token');
+  assert.ok(onlineModal.children[0].children[0].innerHTML.includes(pairingToken), 'HUD modal displays active 6-char pairing token');
   onlineModal.remove();
 
   console.log('=== [5/7] Verifying Token Security (401 Rejection) & PC Remote Console UI ===');
@@ -731,10 +824,9 @@ async function runTests() {
 
   // Test live pairing with TavernWeave oce-lan-bridge.mjs Receiver Hub if available in sibling workspace,
   // or self-contained /oce-hub/* mock server when running standalone
-  const twBridgeCandidate = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')),
-    '../../../../TavernWeave/skills/sillytavern-runtime-debug/scripts/oce-lan-bridge.mjs'
-  );
+  const twBridgeCandidate = process.env.OCE_TW_BRIDGE || fileURLToPath(new URL(
+    '../../TavernWeave/skills/sillytavern-runtime-debug/scripts/oce-lan-bridge.mjs', import.meta.url
+  ));
 
   const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oce-tw-pin-test-'));
   let closeTwHub = null;
@@ -742,10 +834,10 @@ async function runTests() {
   const testPin = '482915';
 
   if (fs.existsSync(twBridgeCandidate)) {
-    const twUrl = new URL(`file:///${twBridgeCandidate.replace(/\\/g, '/')}`).href;
-    const twMod = await import(twUrl);
+    const twMod = await import(pathToFileURL(twBridgeCandidate).href);
+    console.log('▶ Using sibling TavernWeave receiver');
     const hub = await twMod.startTwOceReceiverHub({
-      pin: testPin,
+      host: '127.0.0.1', pin: testPin,
       port: 0,
       outDir: tmpOutDir,
       quiet: true,
@@ -794,10 +886,12 @@ async function runTests() {
     flushIntervalMs: 0,
     getHost: () => ({
       isStageModeEnabled: () => oceEnabledSim,
-      enableStageMode() {
+      enableStageMode(options) {
+        assert.equal(options.persist, false);
         oceEnabledSim = true;
       },
-      disableStageMode() {
+      disableStageMode(options) {
+        assert.equal(options.persist, false);
         oceEnabledSim = false;
       },
       getHardwareProfile: () => ({
@@ -833,6 +927,19 @@ async function runTests() {
     assert.equal(abReport.schemaVersion, 1, 'A/B Performance & Thermal comparison completed and uploaded to TW Hub');
     assert.equal(abReport.oceOn.thermalStatusEnd, 'NONE');
     assert.equal(abReport.nativeOff.thermalStatusEnd, 'MODERATE');
+    assert.equal(oceEnabledSim, true);
+    assert.equal(abReport.oceOn.chatMountBlockingMs, null, 'already active has no measured switch');
+    let active = false;
+    const comparisonHost = {
+      isStageModeEnabled: () => active,
+      enableStageMode({ persist }) { assert.equal(persist, false); active = true; },
+      disableStageMode({ persist }) { assert.equal(persist, false); active = false; },
+    };
+    await assert.rejects(runAutomatedAbComparison({
+      win: browser2.win, doc: browser2.doc, host: comparisonHost, phaseDurationMs: 40,
+      captureScreenshotFn() { throw new Error('capture cancelled'); },
+    }), /capture cancelled/);
+    assert.equal(active, false, 'failed comparison restores the original preference');
 
     assert.ok(fs.existsSync(path.join(tmpOutDir, 'latest-screenshot.png')), 'latest-screenshot.png saved on PC');
     assert.ok(fs.existsSync(path.join(tmpOutDir, 'latest-ab-report.md')), 'latest-ab-report.md saved on PC');
@@ -847,5 +954,6 @@ async function runTests() {
 
 runTests().catch((err) => {
   console.error('❌ TEST SUITE FAILED:', err);
-  process.exitCode = 1;
+  // The assertion may have interrupted an HTTP fixture before its teardown.
+  process.exit(1);
 });

@@ -1,16 +1,8 @@
 /**
  * @file src/hijack/tail-window.js
- * In-Place `#chat` Active Tail Window (`K = 2` default, configurable `1..6`).
- *
- * Architectural invariants:
- * 1. NEVER moves `#chat` out of `body > #sheld > #chat` and NEVER re-parents existing `.mes` siblings,
- *    so `$('#chat > .mes[mesid="..."]')` works 100% natively and live Vue `<Iframe>` instances inside
- *    TavernHelper `.TH-render` containers NEVER reload!
- * 2. Keeps `#chat > .mes` sorted in ascending `mesid` order even when hydrating a historical floor,
- *    so TavernHelper's `Number($('#chat > .mes').first().attr('mesid'))` GC boundary works seamlessly.
- * 3. Non-destructively overrides `power_user.chat_truncation = tailSize` in memory while Stage Mode is
- *    active (protecting `JSON.stringify(power_user)` so dirty truncation values are never persisted to
- *    `settings.json`), restoring the exact original value on disable/uninstall.
+ * Native messages stay in #chat. Insert missing floors in order without
+ * reparenting a surviving editor or iframe. Keep ST's own load limit separate
+ * from the live viewport budget, including changes made while OCE is on.
  */
 
 export const MIN_TAIL_SIZE = 1;
@@ -40,6 +32,11 @@ export function getDirectMesChildren(chatEl) {
     }
   }
   return list;
+}
+
+// Native message/reasoning editors may contain unsaved input even after losing focus.
+export function isEditingFloor(node) {
+  return Boolean(node.querySelector?.('#curEditTextarea') || node.querySelector?.('.reasoning_edit_textarea'));
 }
 
 /**
@@ -176,65 +173,53 @@ export function createTailWindow({
 }) {
   let tailSize = clampTailSize(initialTailSize);
   const pinnedMesIds = new Set();
+  const pinnedMessages = new Map();
   let cutoffIndex = 0;
   let enabled = false;
 
-  // Saved original `power_user.chat_truncation` state for lossless restoration
-  let hasSavedTruncation = false;
-  let savedTruncationValue = undefined;
-  let hadOwnToJSON = false;
-  let savedToJSON = undefined;
+  let truncationOverride = null;
 
   const eventUnsubs = [];
   let boundEventSource = null;
   let viewportDelegate = null;
 
   function applyNonDestructiveTruncationOverride() {
-    const powerUser = bridge.getPowerUser();
-    if (!powerUser || typeof powerUser !== 'object') return;
-
-    if (!hasSavedTruncation) {
-      savedTruncationValue = powerUser.chat_truncation;
-      hasSavedTruncation = true;
-
-      hadOwnToJSON = Object.prototype.hasOwnProperty.call(powerUser, 'toJSON');
-      savedToJSON = powerUser.toJSON;
-
-      // Protect `settings.json` if ST runs `JSON.stringify(power_user)` while Stage Mode is active
-      Object.defineProperty(powerUser, 'toJSON', {
-        configurable: true,
-        enumerable: false,
-        writable: true,
-        value() {
-          const base = hadOwnToJSON && typeof savedToJSON === 'function'
-            ? savedToJSON.call(this)
-            : { ...this };
-          return {
-            ...base,
-            chat_truncation: savedTruncationValue,
-          };
-        },
-      });
-    }
-
-    powerUser.chat_truncation = tailSize;
+    const user = bridge.getPowerUser();
+    if (!user || typeof user !== 'object' || truncationOverride?.user === user) return;
+    restoreOriginalTruncation();
+    const limit = Object.getOwnPropertyDescriptor(user, 'chat_truncation');
+    const json = Object.getOwnPropertyDescriptor(user, 'toJSON');
+    // Don't overwrite another extension's accessor or non-configurable fields.
+    if (!Object.isExtensible(user) || !limit?.configurable || !limit.writable ||
+        (json && (!json.configurable || !('value' in json)))) return;
+    let nativeLimit = user.chat_truncation;
+    const readBudget = () => tailSize;
+    const serialize = function () {
+      const original = typeof json?.value === 'function' ? json.value.call(this) : this;
+      return { ...original, chat_truncation: nativeLimit };
+    };
+    Object.defineProperties(user, {
+      chat_truncation: {
+        configurable: true, enumerable: limit.enumerable,
+        get: readBudget,
+        set(value) { nativeLimit = value; },
+      },
+      toJSON: { configurable: true, writable: true, value: serialize },
+    });
+    truncationOverride = { user, limit: () => nativeLimit, restore() {
+      if (Object.getOwnPropertyDescriptor(user, 'chat_truncation')?.get === readBudget) {
+        Object.defineProperty(user, 'chat_truncation', { ...limit, value: nativeLimit });
+      }
+      if (user.toJSON === serialize) {
+        if (json) Object.defineProperty(user, 'toJSON', json);
+        else delete user.toJSON;
+      }
+    } };
   }
 
   function restoreOriginalTruncation() {
-    if (!hasSavedTruncation) return;
-    const powerUser = bridge.getPowerUser();
-    if (powerUser && typeof powerUser === 'object') {
-      powerUser.chat_truncation = savedTruncationValue;
-      if (hadOwnToJSON) {
-        powerUser.toJSON = savedToJSON;
-      } else {
-        delete powerUser.toJSON;
-      }
-    }
-    hasSavedTruncation = false;
-    savedTruncationValue = undefined;
-    hadOwnToJSON = false;
-    savedToJSON = undefined;
+    truncationOverride?.restore();
+    truncationOverride = null;
   }
 
   function normalizePinnedSet(customPinned) {
@@ -259,16 +244,16 @@ export function createTailWindow({
 
     const label = doc.createElement('span');
     label.className = 'st-hydrated-label';
-    label.textContent = `📌 已唤醒历史交互沙箱 · 第 #${mesId} 楼`;
+    label.textContent = `已保留第 ${mesId} 楼的前端`;
 
     const closeBtn = doc.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'st-hydrated-close-btn';
-    closeBtn.textContent = '收起回虚拟历史';
+    closeBtn.textContent = '解除保留';
     closeBtn.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      dehydrateFloor(mesId);
+      dehydrateFloor(mesNode.getAttribute('mesid'));
     });
 
     banner.appendChild(label);
@@ -285,7 +270,7 @@ export function createTailWindow({
     if (banner) banner.remove();
   }
 
-  function notifyBoundary(prunedCount = 0) {
+  function notifyBoundary(prunedCount = 0, viewportSynced = false) {
     const chat = bridge.getChat();
     const chatLength = Array.isArray(chat) ? chat.length : 0;
     const chatEl = bridge.getChatElement();
@@ -298,7 +283,7 @@ export function createTailWindow({
       prunedCount,
       activeDomCount,
     };
-    onBoundaryChange?.(payload);
+    onBoundaryChange?.(payload, viewportSynced);
     stageBus?.emit?.('tail:boundary', payload);
     return payload;
   }
@@ -352,8 +337,8 @@ export function createTailWindow({
       if (!Number.isFinite(mesId)) continue;
 
       if (mesId < cutoffIndex) {
-        if (effectivePinned.has(mesId)) {
-          decorateHydratedMesNode(node, mesId);
+        if (effectivePinned.has(mesId) || isEditingFloor(node)) {
+          if (effectivePinned.has(mesId)) decorateHydratedMesNode(node, mesId);
         } else {
           // If bidirectional viewport windowing is attached, let viewport controller manage scroll-anchored unloading!
           if (!viewportDelegate) {
@@ -377,7 +362,7 @@ export function createTailWindow({
       });
     }
 
-    const summary = notifyBoundary(prunedCount);
+    const summary = notifyBoundary(prunedCount, Boolean(viewportDelegate && enabled));
     stageBus?.emit?.('tail:pruned', summary);
     return summary;
   }
@@ -399,6 +384,7 @@ export function createTailWindow({
     }
 
     pinnedMesIds.add(id);
+    pinnedMessages.set(id, chat[id]);
 
     const mesChildren = getDirectMesChildren(chatEl);
     const existing = mesChildren.find((el) => Number(el.getAttribute('mesid')) === id);
@@ -428,6 +414,7 @@ export function createTailWindow({
           type: 'normal',
           forceId: id,
           scroll: false,
+          showSwipes: false,
         });
         const evSource = bridge.getEventSource();
         const evTypes = bridge.getEventTypes();
@@ -470,6 +457,7 @@ export function createTailWindow({
     if (!Number.isInteger(id) || id < 0) return false;
 
     const wasPinned = pinnedMesIds.delete(id);
+    pinnedMessages.delete(id);
     const chatEl = bridge.getChatElement();
     let removed = false;
 
@@ -477,7 +465,7 @@ export function createTailWindow({
       const node = getDirectMesChildren(chatEl).find((el) => Number(el.getAttribute('mesid')) === id);
       if (node) {
         undecorateHydratedMesNode(node);
-        if (viewportDelegate && viewportDelegate.isFloorInCurrentWindow(id)) {
+        if (isEditingFloor(node) || (viewportDelegate && viewportDelegate.isFloorInCurrentWindow(id))) {
           // Floor is currently visible on screen; keep it mounted in the viewport window without pinned badge!
           removed = false;
         } else {
@@ -519,7 +507,7 @@ export function createTailWindow({
               (el) => Number(el.getAttribute('mesid')) > id,
             ) || null;
             withSortedFirstInsertion(chatEl, id, nextSib, () => {
-              bridge.addOneMessage(chat[id], { type: 'normal', forceId: id, scroll: false });
+              bridge.addOneMessage(chat[id], { type: 'normal', forceId: id, scroll: false, showSwipes: false });
             });
           }
         }
@@ -541,6 +529,7 @@ export function createTailWindow({
     const onChatChanged = () => {
       if (isInternalMounting) return;
       pinnedMesIds.clear();
+      pinnedMessages.clear();
       if (enabled) {
         pruneChatTail();
       }
@@ -593,42 +582,97 @@ export function createTailWindow({
     return pruneChatTail();
   }
 
-  /**
-   * Disables Stage Mode tail pruning and restores `power_user.chat_truncation`.
-   * Note: We intentionally do NOT move or re-render active `#chat > .mes` nodes unless
-   * the user explicitly requests `reprintNativeChat: true`, preserving live iframes!
-   */
-  function disable({ reprintNativeChat = false } = {}) {
-    enabled = false;
-    restoreOriginalTruncation();
+  // A native window is contiguous. Extending it to a distant unsaved editor
+  // would mount every intervening message in one synchronous task.
+  function getOutsideEditor() {
+    if (!enabled) return null;
+    const limit = Number(truncationOverride ? truncationOverride.limit() : bridge.getPowerUser()?.chat_truncation);
+    const start = (bridge.getChat()?.length || 0) - Math.floor(limit);
+    if (!(limit > 0 && start > 0)) return null;
+    for (const node of getDirectMesChildren(bridge.getChatElement())) {
+      const id = Number(node.getAttribute('mesid'));
+      if (Number.isInteger(id) && id >= 0 && id < start && isEditingFloor(node)) return id;
+    }
+    return null;
+  }
 
+  // printMessages() appends on 1.14, and on newer ST only removes an existing
+  // suffix if its first node is present. Neither contract can restore a sparse DOM.
+  function restoreNativeWindow() {
     const chatEl = bridge.getChatElement();
-    for (const node of getDirectMesChildren(chatEl)) {
+    const chat = bridge.getChat();
+    if (!chatEl || !Array.isArray(chat)) return;
+    const limit = Number(bridge.getPowerUser()?.chat_truncation);
+    let start = limit > 0 ? Math.max(0, chat.length - Math.floor(limit)) : 0;
+    const nodes = getDirectMesChildren(chatEl);
+    const kept = new Map();
+    for (const node of nodes) {
+      const id = Number(node.getAttribute('mesid'));
+      if (isEditingFloor(node) && Number.isInteger(id) && id >= 0) start = Math.min(id, start);
+    }
+    for (const node of nodes) {
+      const id = Number(node.getAttribute('mesid'));
+      if (Number.isInteger(id) && id >= start && id < chat.length && (!kept.has(id) || isEditingFloor(node))) {
+        kept.get(id)?.remove();
+        kept.set(id, node);
+      } else {
+        node.remove();
+      }
+    }
+
+    const more = Array.from(chatEl.children).filter(el => el.id === 'show_more_messages');
+    const button = more.shift();
+    for (const duplicate of more) duplicate.remove();
+    if (!start) button?.remove();
+    else {
+      const el = button || bridge.getDocument().createElement('div');
+      if (!button) {
+        el.id = 'show_more_messages';
+        el.textContent = 'Show more messages';
+      }
+      el.hidden = false;
+      if (chatEl.firstChild !== el) chatEl.insertBefore(el, chatEl.firstChild);
+    }
+
+    let added = 0;
+    const fast = chatEl.querySelector?.('#st-fast-stream') || null;
+    let next = fast;
+    // Descend so the insertion point is always known, even across a large gap.
+    for (let id = chat.length - 1; id >= start; id--) {
+      let node = kept.get(id);
+      if (!node) {
+        const mounted = withSortedFirstInsertion(chatEl, id, next, () =>
+          bridge.addOneMessage(chat[id], { type: 'normal', forceId: id, scroll: false, showSwipes: false }));
+        node = mounted?.[0] || mounted || chatEl.querySelector('.mes[mesid="' + id + '"]');
+        if (!node) continue;
+        added++;
+      }
+      node.classList.toggle('last_mes', id === chat.length - 1);
+      next = node;
+    }
+    bridge.refreshSwipeButtons?.();
+    if (added) {
+      const type = bridge.getEventTypes()?.MORE_MESSAGES_LOADED;
+      if (type) Promise.resolve(bridge.getEventSource()?.emit?.(type)).catch(console.warn);
+    }
+  }
+
+  function disable({ reprintNativeChat = true } = {}) {
+    const wasEnabled = enabled;
+    enabled = false;
+    unbindEvents();
+    restoreOriginalTruncation();
+    for (const node of getDirectMesChildren(bridge.getChatElement())) {
       undecorateHydratedMesNode(node);
     }
-
-    if (reprintNativeChat) {
-      const p = bridge.printMessages();
-      Promise.resolve(p)
-        .then(() => {
-          if (enabled) return;
-          const evSource = bridge.getEventSource();
-          const evTypes = bridge.getEventTypes();
-          if (evSource && typeof evSource.emit === 'function' && evTypes?.MORE_MESSAGES_LOADED) {
-            try {
-              evSource.emit(evTypes.MORE_MESSAGES_LOADED);
-            } catch {
-              // Ignore
-            }
-          }
-        })
-        .catch(() => {});
-    }
+    pinnedMesIds.clear();
+    pinnedMessages.clear();
+    if (wasEnabled && reprintNativeChat) restoreNativeWindow();
   }
 
   function uninstall() {
     unbindEvents();
-    disable({ reprintNativeChat: false });
+    disable();
     pinnedMesIds.clear();
     cutoffIndex = 0;
   }
@@ -639,11 +683,23 @@ export function createTailWindow({
     uninstall,
     pruneChatTail,
     hydrateFloor,
+    getOutsideEditor,
     dehydrateFloor,
     setTailSize,
     getTailSize: () => tailSize,
     getCutoffIndex: () => cutoffIndex,
     getPinnedMesIds: () => new Set(pinnedMesIds),
+    remapPinned(positions) {
+      const messages = [...pinnedMessages.values()];
+      pinnedMessages.clear();
+      pinnedMesIds.clear();
+      for (const message of messages) {
+        const id = positions.get(message);
+        if (id === undefined) continue;
+        pinnedMesIds.add(id);
+        pinnedMessages.set(id, message);
+      }
+    },
     isFloorPinned: (mesId) => pinnedMesIds.has(Number(mesId)),
     isEnabled: () => enabled,
     getActiveDomMesCount: () => getDirectMesChildren(bridge.getChatElement()).length,

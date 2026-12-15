@@ -3,6 +3,7 @@
  * Pure ES2022 Module — Zero external npm dependencies.
  */
 
+import { createLifecyclePanel } from './lifecycle-panel.js';
 import {
   sanitizePayload,
   extractTagSkeleton,
@@ -283,7 +284,7 @@ export class StageTelemetryAgent {
     };
 
     this.perfMetrics = {
-      fps: 60,
+      fps: null,
       maxFrameGapMs: 0,
       frameDropCount: 0,
       domMesCount: 0,
@@ -301,8 +302,8 @@ export class StageTelemetryAgent {
     };
 
     this._cleanupFns = [];
-    this._hookedIframeWindows = new WeakSet();
-    this._hookedIframeElements = new WeakSet();
+    // Each live document has its own listeners. Navigation can reuse the WindowProxy.
+    this._iframeBindings = new Map();
     this._flushTimer = null;
     this._listeners = new Set();
 
@@ -388,17 +389,26 @@ export class StageTelemetryAgent {
         this.logs.splice(0, this.logs.length - this.maxEvents);
       }
 
-      this.pendingUpload.push(entry);
-      if (this.pendingUpload.length > this.maxEvents) {
-        this.pendingUpload.splice(0, this.pendingUpload.length - this.maxEvents);
+      if (!this.twHub.statsOnly) {
+        this.pendingUpload.push(entry);
+        if (this.pendingUpload.length > this.maxEvents) {
+          this.pendingUpload.splice(0, this.pendingUpload.length - this.maxEvents);
+        }
       }
 
       this._notifyListeners(entry);
 
-      // Flush high-priority errors immediately if server plugin isn't explicitly known offline
-      if ((entry.level === 'ERROR' || entry.category === 'IFRAME') && this._serverAvailable !== false) {
-        queueMicrotask(() => {
-          this.flush().catch(() => {});
+      // Coalesce bursts without dispatching queued logs to a newly paired receiver.
+      if ((entry.level === 'ERROR' || entry.category === 'IFRAME') && !this._urgentFlush &&
+          !this.twHub.statsOnly && (this.twHub.connected || this._serverAvailable === true)) {
+        const hub = this.twHub;
+        this._urgentFlush = true;
+        queueMicrotask(async () => {
+          try {
+            if (this.twHub === hub && (hub.connected || this._serverAvailable === true) && this.pendingUpload.length) {
+              await this.flush();
+            }
+          } catch {} finally { this._urgentFlush = false; }
         });
       }
 
@@ -423,11 +433,15 @@ export class StageTelemetryAgent {
 
     if (this.flushIntervalMs > 0) {
       this._flushTimer = setInterval(() => {
-        if (this.pendingUpload.length > 0 && this._serverAvailable !== false) {
+        if (this.twHub.connected && this.twHub.statsOnly) {
+          if (!this._statsPending && Date.now() - (this._lastStatsAttempt || 0) >= 2000) {
+            this.flush().catch(() => {});
+          }
+        } else if (this.pendingUpload.length > 0 && (this.twHub.connected || this._serverAvailable === true)) {
           this.flush().catch(() => {});
         }
       }, this.flushIntervalMs);
-      if (typeof this._flushTimer?.unref === "function") this._flushTimer.unref();
+
       if (typeof this._flushTimer?.unref === 'function') {
         this._flushTimer.unref();
       }
@@ -440,8 +454,10 @@ export class StageTelemetryAgent {
    * Cleanly detaches all wrappers, observers, and timers.
    */
   stop() {
+    for (const detach of this._iframeBindings.values()) detach();
     if (!this._started) return;
     this._started = false;
+    this._statsPending?.abort();
     if (this._flushTimer) {
       clearInterval(this._flushTimer);
       this._flushTimer = null;
@@ -455,6 +471,8 @@ export class StageTelemetryAgent {
   }
 
   destroy() {
+    this.closeDiagnostics?.();
+    this.disconnectTwHub();
     this.stop();
     this._listeners.clear();
   }
@@ -483,45 +501,25 @@ export class StageTelemetryAgent {
   // SOURCE 1: Console & Global Window Error / UnhandledRejection Tap
   // ============================================================================
   _installConsoleAndWindowTap() {
-    if (this.con) {
-      const origError = this.con.error;
-      const origWarn = this.con.warn;
-
-      if (typeof origError === 'function') {
-        this.con.error = (...args) => {
+    const con = this.con;
+    for (const key of ['error', 'warn']) {
+      const original = con?.[key];
+      if (typeof original !== 'function') continue;
+      let owner = this;
+      function capture(...args) {
+        if (owner) {
           try {
-            const { message, stack } = formatArgsToMessage(args, this.privacy);
-            this.recordEvent({
-              level: 'ERROR',
-              category: 'CONSOLE',
-              message,
-              stack,
-            });
+            const { message, stack } = formatArgsToMessage(args, owner.privacy);
+            owner.recordEvent({ level: key.toUpperCase(), category: 'CONSOLE', message, stack });
           } catch {}
-          return origError.apply(this.con, args);
-        };
-        this._cleanupFns.push(() => {
-          this.con.error = origError;
-        });
+        }
+        return original.apply(con, args);
       }
-
-      if (typeof origWarn === 'function') {
-        this.con.warn = (...args) => {
-          try {
-            const { message, stack } = formatArgsToMessage(args, this.privacy);
-            this.recordEvent({
-              level: 'WARN',
-              category: 'CONSOLE',
-              message,
-              stack,
-            });
-          } catch {}
-          return origWarn.apply(this.con, args);
-        };
-        this._cleanupFns.push(() => {
-          this.con.warn = origWarn;
-        });
-      }
+      try { con[key] = capture; } catch { continue; }
+      this._cleanupFns.push(() => {
+        owner = null;
+        if (con[key] === capture) con[key] = original;
+      });
     }
 
     if (this.win && typeof this.win.addEventListener === 'function') {
@@ -610,11 +608,11 @@ export class StageTelemetryAgent {
   }
 
   attachIframe(iframeEl) {
-    if (!iframeEl || typeof iframeEl !== 'object') return;
+    if (!iframeEl || typeof iframeEl !== 'object' || this._iframeBindings.has(iframeEl)) return;
     const { mesid, iframeIndex } = this._resolveIframeFloorInfo(iframeEl);
 
     // Track nested iframe remount thrashing during active streaming
-    if (this.activePhase === 'streaming' && mesid !== null && !this._hookedIframeElements.has(iframeEl)) {
+    if (this.activePhase === 'streaming' && mesid !== null) {
       const count = (this._iframeRemountCounter.get(mesid) || 0) + 1;
       this._iframeRemountCounter.set(mesid, count);
       if (count >= 3) {
@@ -630,7 +628,10 @@ export class StageTelemetryAgent {
       }
     }
 
+    let unbind;
     const bindContentWindow = () => {
+      unbind?.();
+      unbind = null;
       let cw = null;
       try {
         cw = iframeEl.contentWindow;
@@ -640,7 +641,7 @@ export class StageTelemetryAgent {
         return;
       }
 
-      if (this._hookedIframeWindows.has(cw)) return;
+
       try {
         const onIframeError = (ev) => {
           const info = this._resolveIframeFloorInfo(iframeEl);
@@ -685,24 +686,23 @@ export class StageTelemetryAgent {
 
         cw.addEventListener('error', onIframeError);
         cw.addEventListener('unhandledrejection', onIframeRejection);
-        this._hookedIframeWindows.add(cw);
+        unbind = () => {
+          try {
+            cw.removeEventListener('error', onIframeError);
+            cw.removeEventListener('unhandledrejection', onIframeRejection);
+          } catch { /* The frame may have navigated to another origin. */ }
+        };
       } catch {
         // Cross-origin frame blocked listener attachment — ignore safely
       }
     };
 
-    if (!this._hookedIframeElements.has(iframeEl)) {
-      this._hookedIframeElements.add(iframeEl);
-      if (typeof iframeEl.addEventListener === 'function') {
-        iframeEl.addEventListener('load', bindContentWindow);
-        this._cleanupFns.push(() => {
-          try {
-            iframeEl.removeEventListener('load', bindContentWindow);
-          } catch {}
-        });
-      }
-    }
-
+    iframeEl.addEventListener?.('load', bindContentWindow);
+    this._iframeBindings.set(iframeEl, () => {
+      iframeEl.removeEventListener?.('load', bindContentWindow);
+      unbind?.();
+      this._iframeBindings.delete(iframeEl);
+    });
     bindContentWindow();
   }
 
@@ -731,12 +731,14 @@ export class StageTelemetryAgent {
     if (!targetNode) return;
 
     const observer = new MutationObs((mutations) => {
-      let sawAddedNodes = false;
+      let changed = false;
+      let removed = false;
       for (const m of mutations) {
-        if (!m.addedNodes || m.addedNodes.length === 0) continue;
-        sawAddedNodes = true;
+        if (m.removedNodes?.length) removed = true;
+        if (!m.addedNodes?.length) continue;
+        changed = true;
         for (const node of m.addedNodes) {
-          if (!node || node.nodeType !== 1) continue;
+          if (!node || node.nodeType !== 1 || !targetNode.contains(node)) continue;
           if (String(node.tagName || '').toUpperCase() === 'IFRAME') {
             this.attachIframe(node);
           } else if (typeof node.querySelectorAll === 'function') {
@@ -745,9 +747,12 @@ export class StageTelemetryAgent {
           }
         }
       }
-      if (sawAddedNodes) {
-        this.captureDomStats(false);
+      if (removed) {
+        for (const [frame, detach] of this._iframeBindings) {
+          if (!targetNode.contains(frame)) detach();
+        }
       }
+      if (changed || removed) this.captureDomStats(false);
     });
 
     observer.observe(targetNode, { childList: true, subtree: true });
@@ -1013,16 +1018,21 @@ export class StageTelemetryAgent {
     // 2. rAF Frame-Gap Detector (delta > 65ms) + rolling FPS meter
     if (this.raf && this.caf) {
       let rafId = null;
-      let lastFrameTs = nowMs(this.perf);
+      let lastFrameTs = null;
       let framesInWindow = 0;
-      let windowStartTs = lastFrameTs;
-
+      let windowStartTs = null;
+      const resetMeter = () => {
+        this.perfMetrics.fps = null;
+        lastFrameTs = windowStartTs = null;
+        framesInWindow = 0;
+      };
+      this.doc?.addEventListener?.('visibilitychange', resetMeter);
       const tick = (stamp) => {
         const ts = typeof stamp === 'number' ? stamp : nowMs(this.perf);
+        if (lastFrameTs === null) lastFrameTs = windowStartTs = ts;
         const delta = ts - lastFrameTs;
         lastFrameTs = ts;
-        framesInWindow += 1;
-
+        if (delta > 0) framesInWindow++;
         const isHidden = this.doc?.visibilityState === 'hidden';
         if (!isHidden && delta > 65 && delta < 10000) {
           this.perfMetrics.frameDropCount += 1;
@@ -1042,7 +1052,7 @@ export class StageTelemetryAgent {
 
         const elapsedWindow = ts - windowStartTs;
         if (elapsedWindow >= 1000) {
-          this.perfMetrics.fps = Math.min(120, Math.round((framesInWindow * 1000) / elapsedWindow));
+          this.perfMetrics.fps = isHidden ? null : Math.round((framesInWindow * 1000) / elapsedWindow);
           framesInWindow = 0;
           windowStartTs = ts;
         }
@@ -1054,6 +1064,8 @@ export class StageTelemetryAgent {
 
       rafId = this.raf(tick);
       this._cleanupFns.push(() => {
+        this.doc?.removeEventListener?.('visibilitychange', resetMeter);
+        resetMeter();
         if (rafId !== null) this.caf(rafId);
       });
     }
@@ -1062,39 +1074,31 @@ export class StageTelemetryAgent {
   // ============================================================================
   // SOURCE 5: DOM Stats, Dual-Channel Transport, PC Command Executor & Offline Export
   // ============================================================================
-  captureDomStats(emitLog = true) {
-    if (!this.doc || typeof this.doc.querySelectorAll !== 'function') {
-      return { ...this.perfMetrics };
-    }
-    const mesNodes = this.doc.querySelectorAll('#chat .mes, .mes');
-    const iframes = this.doc.querySelectorAll('#chat iframe, iframe');
-    const allNodes = this.doc.querySelectorAll('*');
-
-    this.perfMetrics.domMesCount = mesNodes.length;
-    this.perfMetrics.activeIframes = iframes.length;
-    this.perfMetrics.totalDomNodes = allNodes.length;
-
+  captureDomStats(emitLog = true, countAllNodes = emitLog) {
+    const chat = this.getHost?.()?.bridge?.getChatElement?.() || this.doc?.getElementById?.('chat');
+    const domMesCount = Array.from(chat?.children || []).filter(node =>
+      node.classList?.contains('mes') ?? String(node.className || '').split(/\s+/).includes('mes')
+    ).length;
+    const activeIframes = chat?.querySelectorAll?.('iframe').length || 0;
+    // Counting the entire application on every streaming mutation is expensive.
+    if (countAllNodes) this.perfMetrics.totalDomNodes = this.doc?.querySelectorAll?.('*').length || 0;
+    const totalDomNodes = this.perfMetrics.totalDomNodes;
+    this.perfMetrics.domMesCount = domMesCount;
+    this.perfMetrics.activeIframes = activeIframes;
     if (emitLog) {
       this.recordEvent({
-        level: 'INFO',
-        category: 'PERF',
-        code: 'DOM_STATS_SNAPSHOT',
-        message: `DOM Snapshot: .mes=${mesNodes.length}, activeIframes=${iframes.length}, totalNodes=${allNodes.length}`,
+        level: 'INFO', category: 'PERF', code: 'DOM_STATS_SNAPSHOT',
+        message: `DOM Snapshot: .mes=${domMesCount}, activeIframes=${activeIframes}, totalNodes=${totalDomNodes}`,
       });
     }
-
-    return {
-      domMesCount: mesNodes.length,
-      activeIframes: iframes.length,
-      totalDomNodes: allNodes.length,
-    };
+    return { domMesCount, activeIframes, totalDomNodes };
   }
 
   /**
    * Builds a complete standalone diagnostic JSON bundle directly in the browser (works offline!).
    */
   exportDiagnosticBundle() {
-    this.captureDomStats(false);
+    this.captureDomStats(false, true);
     const rawBundle = {
       schemaVersion: 1,
       generatedAt: new Date().toISOString(),
@@ -1135,6 +1139,11 @@ export class StageTelemetryAgent {
     return bundle;
   }
 
+  disconnectServerPlugin() {
+    this._serverAvailable = false;
+    this.localServerState = null;
+  }
+
   async probeServerPlugin() {
     if (!this.fetchFn) {
       this._serverAvailable = false;
@@ -1151,7 +1160,8 @@ export class StageTelemetryAgent {
       }
       const data = await res.json();
       this._serverAvailable = true;
-      return { available: true, ...data };
+      this.localServerState = { available: true, ...data };
+      return this.localServerState;
     } catch (err) {
       this._serverAvailable = false;
       return { available: false, error: err.message };
@@ -1170,18 +1180,21 @@ export class StageTelemetryAgent {
     if (!res.ok) {
       throw new Error(`LAN toggle HTTP ${res.status}`);
     }
+    const data = await res.json();
     this._serverAvailable = true;
-    return await res.json();
+    this.localServerState = { available: true, ...data };
+    return data;
   }
 
   async uploadDiagnosticArtifact(kind, payload, cmdId = null) {
+    if (this.twHub.statsOnly) return [];
     const body = { kind, cmdId, payload };
     const results = [];
 
     // 1. Upload to paired TavernWeave PC Hub over Wi-Fi if connected
-    if (this.twHub.connected && this.twHub.hubUrl && this.fetchFn) {
+    if (this.twHub.connected && !this.twHub.statsOnly && this.twHub.hubUrl && this.fetchFn) {
       try {
-        const url = `${this.twHub.hubUrl}/oce-hub/artifact?pin=${encodeURIComponent(this.twHub.pin)}`;
+        const url = `${this.twHub.hubUrl}/oce-hub/artifact`;
         const res = await this.fetchFn(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-OCE-Pin': this.twHub.pin },
@@ -1194,7 +1207,7 @@ export class StageTelemetryAgent {
     }
 
     // 2. Upload to local Server Plugin if installed
-    if (this._serverAvailable !== false && this.fetchFn) {
+    if (this._serverAvailable === true && !this.twHub.statsOnly && this.fetchFn) {
       try {
         const res = await this.fetchFn(`${this.pluginBaseUrl}/artifact`, {
           method: 'POST',
@@ -1234,6 +1247,9 @@ export class StageTelemetryAgent {
 
   async runAndSendAbComparison({ cmdId = null, phaseDurationMs = 1500 } = {}) {
     const hostInstance = this.getHost?.() || this.win?.STOverclockingEngine || this.win?.STStageHost || null;
+    if (hostInstance?.tailWindow?.getOutsideEditor?.() != null) {
+      throw new Error('请先保存或取消历史楼层的编辑，再进行性能对比。');
+    }
     const report = await runAutomatedAbComparison({
       win: this.win,
       doc: this.doc,
@@ -1253,114 +1269,57 @@ export class StageTelemetryAgent {
     return report;
   }
 
-  /**
-   * Pairs pure-frontend OCE (e.g. SillyDroid / Mobile Browser) directly with a TavernWeave PC Receiver Hub
-   * on the same Wi-Fi using ONLY a 6-digit numeric PIN (plus optional IP hint fallback).
-   */
-  async pairWithTwHub({ pin, hostHint = '', port = DEFAULT_TW_HUB_PORT } = {}) {
+  // The desktop app shows the address to use. Pair only with that destination.
+  async pairWithTwHub({ pin, hostHint = '', port = DEFAULT_TW_HUB_PORT, requireStatsOnly = false, signal } = {}) {
     const cleanPin = String(pin || '').trim();
-    if (!/^\d{6}$/.test(cleanPin)) {
-      throw new Error('请输入有效的 6 位纯数字 PIN 码');
+    if (!/^\d{6}$/.test(cleanPin)) throw new Error('请输入电脑上显示的 6 位配对码。');
+    if (!this.fetchFn) throw new Error('当前浏览器不支持网络请求。');
+    const host = String(hostHint || '127.0.0.1').trim().replace(/^http:\/\//i, '').replace(/\/$/, '');
+    const match = /^(localhost|(?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?$/i.exec(host);
+    const targetPort = Number(match?.[2] || port);
+    if (!match || targetPort < 1 || targetPort > 65535 || !Number.isInteger(targetPort)) {
+      throw new Error('请按电脑诊断台显示的地址填写，例如 127.0.0.1。');
     }
-    if (!this.fetchFn) {
-      throw new Error('当前环境不支持 fetch 网络请求');
+    const ip = match[1].toLowerCase();
+    if (ip !== 'localhost') {
+      const bytes = ip.split('.').map(Number);
+      const [a, b] = bytes;
+      if (bytes.some(n => n > 255) || bytes.join('.') !== ip ||
+          !(a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31))) {
+        throw new Error('请填写本机或同一局域网内的电脑地址。');
+      }
     }
-
-    const targetPort = Number(port) || DEFAULT_TW_HUB_PORT;
-    const candidates = [];
-    const addCandidate = (ip) => {
-      const s = String(ip || '').trim().replace(/^https?:\/\//i, '').replace(/:\d+.*$/, '');
-      if (s && !candidates.includes(s)) candidates.push(s);
-    };
-
-    if (hostHint) addCandidate(hostHint);
+    const base = 'http://' + ip + ':' + targetPort;
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    const timer = setTimeout(cancel, 6000);
+    signal?.addEventListener('abort', cancel, { once: true });
     try {
-      const remembered = this.win?.localStorage?.getItem?.(TW_LAST_HOST_STORAGE_KEY);
-      if (remembered) addCandidate(remembered);
-    } catch {}
-
-    const locHost = String(this.win?.location?.hostname || '').trim();
-    if (locHost && locHost !== 'localhost' && locHost !== '127.0.0.1') {
-      addCandidate(locHost);
-      const m = /^(\d+\.\d+\.\d+)\.\d+$/.exec(locHost);
-      if (m) {
-        for (let i = 2; i <= 254; i += 1) addCandidate(`${m[1]}.${i}`);
+      if (signal?.aborted) throw new Error('已取消配对。');
+      const response = await this.fetchFn(base + '/oce-hub/hello', {
+        method: 'GET', headers: { 'X-OCE-Pin': cleanPin }, signal: abort.signal,
+        cache: 'no-store', redirect: 'error',
+      }).catch(() => null);
+      if (response?.status === 401) throw new Error('PIN 配对码不匹配，请核对电脑上的 6 位数字。');
+      const data = response?.ok ? await response.json().catch(() => null) : null;
+      if (signal?.aborted) throw new Error('已取消配对。');
+      if (!data?.ok || data.service !== 'tw-oce-hub') {
+        throw new Error('没有连上电脑。请检查是否已开启接收、地址正确，且两端在同一台电脑或同一网络。');
       }
+      if (requireStatsOnly && data.statsOnly !== true) {
+        throw new Error('对方是旧版调试服务。请改用 TW 电脑诊断台，或在高级工具中明确选择旧版连接。');
+      }
+      return await this._finalizeTwHubConnection(ip, targetPort, base, cleanPin, data.statsOnly === true, signal);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
     }
-    addCandidate('127.0.0.1');
-    addCandidate('localhost');
-
-    // Common home/router Wi-Fi /24 priority addresses (gateway neighbors where Windows/Mac dev PCs typically lease DHCP)
-    for (const prefix of ['192.168.31', '192.168.1', '192.168.0', '192.168.3', '192.168.2', '192.168.50', '10.0.0']) {
-      for (const hostNum of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 20, 50, 88, 100, 101, 102, 103, 104, 105, 106, 108, 110, 120, 128, 150, 168, 200]) {
-        addCandidate(`${prefix}.${hostNum}`);
-      }
-    }
-
-    let sawPinMismatch = false;
-    const probeOne = async (ip, timeoutMs = 420) => {
-      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
-      try {
-        const base = `http://${ip}:${targetPort}`;
-        const res = await this.fetchFn(`${base}/oce-hub/hello?pin=${encodeURIComponent(cleanPin)}`, {
-          method: 'GET',
-          ...(ctrl ? { signal: ctrl.signal } : {}),
-        });
-        if (res.status === 401) {
-          sawPinMismatch = true;
-          return null;
-        }
-        if (!res.ok) return null;
-        const data = await res.json();
-        if (data?.ok && data?.service === 'tw-oce-hub') {
-          return { ip, base, data };
-        }
-      } catch {
-        // Unreachable host
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-      return null;
-    };
-
-    const explicitHintIp = hostHint
-      ? String(hostHint).trim().replace(/^https?:\/\//i, '').replace(/:\d+.*$/, '')
-      : '';
-
-    // Fast priority pass on top 6 candidates first (instant <50ms if localhost, explicit hint, or cached PC IP!)
-    const fastBatch = candidates.slice(0, 6);
-    for (const fastIp of fastBatch) {
-      const hit = await probeOne(fastIp, 650);
-      if (hit) {
-        return this._finalizeTwHubConnection(hit.ip, targetPort, hit.base, cleanPin);
-      }
-      if (explicitHintIp && fastIp === explicitHintIp && sawPinMismatch) {
-        this.twHub.connected = false;
-        this.twHub.lastError = '6 位 PIN 码不匹配，请核对电脑终端显示的 6 位数字。';
-        throw new Error(this.twHub.lastError);
-      }
-    }
-
-    // Parallel wave scan across remaining LAN candidates (batch size 28)
-    const rest = candidates.slice(6);
-    const BATCH = 28;
-    for (let offset = 0; offset < rest.length; offset += BATCH) {
-      const slice = rest.slice(offset, offset + BATCH);
-      const results = await Promise.all(slice.map((ip) => probeOne(ip, 380)));
-      const hit = results.find(Boolean);
-      if (hit) {
-        return this._finalizeTwHubConnection(hit.ip, targetPort, hit.base, cleanPin);
-      }
-    }
-
-    this.twHub.connected = false;
-    this.twHub.lastError = '未在当前局域网扫到匹配该 6 位 PIN 码的电脑接收台（请确认手机与电脑连同一 Wi-Fi，或展开下方填入电脑局域网 IP）。';
-    throw new Error(this.twHub.lastError);
   }
 
-  async _finalizeTwHubConnection(ip, port, hubUrl, pin) {
-    this.twHub = {
+  async _finalizeTwHubConnection(ip, port, hubUrl, pin, statsOnly = false, signal) {
+    this.disconnectTwHub();
+    const hub = this.twHub = {
+      statsOnly,
       connected: true,
       hubUrl,
       pin,
@@ -1378,14 +1337,27 @@ export class StageTelemetryAgent {
       code: 'TW_HUB_PAIRED',
       message: `Paired with TavernWeave PC Receiver at ${hubUrl} via 6-digit PIN`,
     });
-    await this.flush();
-    return { ok: true, ...this.twHub };
+    const cancel = () => { if (this.twHub === hub) this.disconnectTwHub(); };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const receipt = await this.flush();
+      if (this.twHub !== hub || signal?.aborted) {
+        throw new Error(hub.lastError || '已取消配对。');
+      }
+      if (!hub.connected || (statsOnly && !receipt?.ok)) {
+        this.disconnectTwHub();
+        throw new Error('电脑端未确认连接，请检查接收状态。');
+      }
+      return { ok: true, ...hub };
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
   }
 
   disconnectTwHub() {
-    this.twHub.connected = false;
-    this.twHub.hubUrl = '';
-    this.twHub.pin = '';
+    this._statsPending?.abort();
+    this._statsPending = null;
+    this.twHub = { ...this.twHub, statsOnly: false, connected: false, hubUrl: '', pin: '' };
     return { ...this.twHub };
   }
 
@@ -1471,8 +1443,46 @@ export class StageTelemetryAgent {
    */
   async flush() {
     if (!this.fetchFn) return { ok: false, offline: true };
+    // The desktop console negotiates a numeric-only channel. Never fall through
+    // to log/artifact upload or process remote commands on this channel.
+    const hub = this.twHub;
+    if (hub.connected && hub.statsOnly) {
+      if (this._statsPending) return { ok: false, busy: true };
+      const abort = this._statsPending = new AbortController();
+      this._lastStatsAttempt = Date.now();
+      const timer = setTimeout(() => abort.abort(), 5500);
+      try {
+        this.captureDomStats(false);
+        const perfMetrics = {};
+        for (const key of ['fps', 'domMesCount', 'activeIframes', 'skippedStreamReflows', 'longTaskCount', 'maxLongTaskMs', 'lastTtftMs']) {
+          const value = this.perfMetrics[key];
+          if (Number.isFinite(value)) perfMetrics[key] = value;
+        }
+        const response = await this.fetchFn(hub.hubUrl + '/oce-hub/ingest', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-OCE-Pin': hub.pin },
+          body: JSON.stringify({ perfMetrics }), signal: abort.signal, redirect: 'error',
+        });
+        if (!response.ok || !(await response.json()).ok) throw new Error();
+        if (this.twHub !== hub || abort.signal.aborted) return { ok: false, cancelled: true };
+        hub.lastSyncAt = new Date().toISOString();
+        return { ok: true };
+      } catch {
+        if (this.twHub === hub && this._statsPending === abort) {
+          hub.lastError = '电脑已停止接收或连接中断，请重新配对。';
+          this.disconnectTwHub();
+          this.onTwDisconnect?.(hub.lastError);
+        }
+        return { ok: false, offline: true };
+      } finally {
+        clearTimeout(timer);
+        if (this._statsPending === abort) this._statsPending = null;
+      }
+    }
 
+    if (!hub.connected && this._serverAvailable === false) return { ok: false, offline: true };
     const thermalSnap = await sampleThermalAndPowerState(this.win, this.doc);
+    // A different pairing may have completed during the async power sample.
+    if (this.twHub !== hub || hub.statsOnly) return { ok: false, cancelled: true };
     const hostTele = (this.getHost?.() || this.win?.STOverclockingEngine)?.getTelemetry?.() || {};
     const enrichedPerf = {
       ...this.perfMetrics,
@@ -1503,33 +1513,39 @@ export class StageTelemetryAgent {
     );
 
     // Channel A: Direct push to paired TavernWeave PC Receiver Hub over Wi-Fi (works with 0 server plugin on phone!)
-    if (this.twHub.connected && this.twHub.hubUrl) {
+    if (hub.connected && hub.hubUrl) {
       try {
-        const hubRes = await this.fetchFn(`${this.twHub.hubUrl}/oce-hub/ingest?pin=${encodeURIComponent(this.twHub.pin)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-OCE-Pin': this.twHub.pin },
+        const hubRes = await this.fetchFn(`${hub.hubUrl}/oce-hub/ingest`, {
+          method: 'POST', redirect: 'error',
+          headers: { 'Content-Type': 'application/json', 'X-OCE-Pin': hub.pin },
           body: JSON.stringify(payload),
         });
+        if (this.twHub !== hub) return { ok: false, cancelled: true };
         if (hubRes.ok) {
-          this.twHub.lastSyncAt = new Date().toISOString();
+          hub.lastSyncAt = new Date().toISOString();
           const hubJson = await hubRes.json();
           if (Array.isArray(hubJson.commands) && hubJson.commands.length > 0) {
             for (const cmd of hubJson.commands) {
+              if (this.twHub !== hub) return { ok: false, cancelled: true };
               await this.executeRemoteCommand(cmd);
             }
           }
-          if (this._serverAvailable === false) {
+          if (this._serverAvailable !== true) {
             return hubJson;
           }
         } else if (hubRes.status === 401) {
-          this.twHub.connected = false;
-          this.twHub.lastError = 'PIN 码已失效或电脑端已重启，请重新输入新 PIN 码配对。';
+          hub.lastError = '配对码已失效或电脑端已重启，请重新配对。';
+          this.disconnectTwHub();
+          this.onTwDisconnect?.(hub.lastError);
         }
       } catch (err) {
-        this.twHub.lastError = err.message;
+        hub.lastError = err.message;
       }
     }
 
+    if (this.twHub !== hub || this._serverAvailable === false || (hub.connected && this._serverAvailable !== true)) {
+      return { ok: false, offline: true };
+    }
     try {
       const res = await this.fetchFn(`${this.pluginBaseUrl}/ingest`, {
         method: 'POST',
@@ -1550,10 +1566,11 @@ export class StageTelemetryAgent {
 
       if (Array.isArray(result.commands) && result.commands.length > 0) {
         for (const cmd of result.commands) {
+          if (this.twHub !== hub) return { ok: false, cancelled: true };
           await this.executeRemoteCommand(cmd);
         }
         // Immediately sync command results back to the server so PC SSE sees them right away
-        if (this.pendingUpload.length > 0) {
+        if (this.twHub === hub && this.pendingUpload.length > 0) {
           const followBatch = this.pendingUpload.splice(0, this.pendingUpload.length);
           await this.fetchFn(`${this.pluginBaseUrl}/ingest`, {
             method: 'POST',
@@ -1585,290 +1602,249 @@ export function createTelemetryAgent(options = {}) {
   return new StageTelemetryAgent(options);
 }
 
-/**
- * Renders the HUD [📡 远程日志 / 导出诊断] Offline Fallback & LAN Pairing Modal UI.
- */
-export async function renderDiagnosticsModal(agent, options = {}) {
-  const doc = options.documentObj || agent?.doc || (typeof document !== 'undefined' ? document : null);
-  if (!doc || typeof doc.createElement !== 'function') {
-    throw new Error('DOM document is required to render diagnostics modal');
+// Shared content for the settings tabs and callers of the standalone diagnostics API.
+export function createDiagnosticViews(agent, { container, show, close, initialLan, minimize } = {}) {
+  const doc = container.ownerDocument || agent.doc;
+  const lifecycle = createLifecyclePanel(agent, doc, { show, minimize });
+  const card = doc.createElement('section');
+  card.className = 'oce-pair';
+  container.appendChild(card);
+  container.appendChild(lifecycle.root);
+  const icon = name => '<i aria-hidden="true" class="fa-solid fa-' + name + '"></i>';
+  const escape = value => String(value ?? '').replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  let lan = initialLan || agent.localServerState;
+  let busy = false;
+  let legacy = false;
+  let disposed = false;
+  let pairing;
+  let address = '';
+  let message = '';
+  let problem = false;
+  try { address = agent.win?.localStorage?.getItem?.(TW_LAST_HOST_STORAGE_KEY) || ''; } catch {}
+  const action = (key, label, cls = '') =>
+    '<button type="button" data-act="' + key + '" class="' + cls + '">' + label + '</button>';
+  const notice = (text, error = false) => {
+    message = text; problem = error;
+    const el = card.querySelector?.('[data-pair-result]');
+    if (el) { el.textContent = message; el.classList.toggle('oce-error', problem); }
+  };
+
+  let refreshTimer;
+  const metrics = [['帧率', 'fps'], ['已加载楼层', 'domMesCount'], ['内嵌页面', 'activeIframes'], ['长任务', 'longTaskCount']];
+  function refreshNumbers() {
+    if (disposed || card.hidden || container.hidden) return;
+    const nodes = card.querySelectorAll('.oce-mini-metrics b');
+    metrics.forEach(([,key], i) => {
+      const text = String(agent.perfMetrics[key] ?? '—');
+      if (nodes[i] && nodes[i].textContent !== text) nodes[i].textContent = text;
+    });
   }
-
-  const existing = typeof doc.getElementById === 'function' ? doc.getElementById('st-stage-telemetry-modal') : null;
-  if (existing && typeof existing.remove === 'function') {
-    existing.remove();
-  }
-
-  const overlay = doc.createElement('div');
-  overlay.id = 'st-stage-telemetry-modal';
-  overlay.style.cssText =
-    'position:fixed;top:0;left:0;width:100vw;height:100vh;width:100dvw;height:100dvh;z-index:99999;background:rgba(5,8,14,0.78);display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 10px;box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#e6edf3;';
-
-  const card = doc.createElement('div');
-  card.style.cssText =
-    'width:min(760px,100%);margin:auto 0;box-sizing:border-box;background:#131822;border:1px solid #28354a;border-radius:12px;padding:14px 16px;box-shadow:0 20px 50px rgba(0,0,0,0.65);display:flex;flex-direction:column;gap:12px;font-size:13px;';
-
-  const pluginStatus = await agent.probeServerPlugin();
-  let lanState = pluginStatus;
-  let pairStatusMsg = '';
-  let abRunning = false;
-
-  let rememberedHost = '';
-  try {
-    rememberedHost = agent?.win?.localStorage?.getItem?.(TW_LAST_HOST_STORAGE_KEY) || '';
-  } catch {}
-
-  function renderModalContent() {
+  function render() {
+    if (disposed) return;
+    const tw = agent.getTwHubStatus();
     const bundle = agent.exportDiagnosticBundle();
-    const hints = bundle.bottleneckHints || [];
-    const recentLogs = (bundle.logs || []).slice(-60);
-    const tw = agent.getTwHubStatus ? agent.getTwHubStatus() : { connected: false };
+    const perf = bundle.perfMetrics;
     const ab = agent.lastAbReport;
-
-    const cloudNoticeHtml = `
-      <div style="padding:9px 12px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.42);border-radius:8px;color:#fde68a;font-size:12px;line-height:1.5;">
-        <strong>${CLOUD_TAVERN_LAN_NOTICE}</strong>
+    const open = Array.from(card.querySelectorAll?.('details[open]') || [], el => el.dataset.section);
+    const checked = value => value ? ' checked' : '';
+    const report = ab ? `<div class="oce-sub">原生 → 超频 · 页面节点 ${ab.nativeOff.totalDomNodes} → ${ab.oceOn.totalDomNodes} · 内嵌页面 ${ab.nativeOff.liveIframes} → ${ab.oceOn.liveIframes} · 平均帧率 ${ab.nativeOff.avgFps} → ${ab.oceOn.avgFps} fps · 负载估算 ${ab.nativeOff.thermalLoadScore} → ${ab.oceOn.thermalLoadScore} · 热状态 ${escape(ab.oceOn.thermalStatusEnd)}</div>` : '';
+    const legacyTools = tw.connected && tw.statsOnly ? '' : `
+      <div class="oce-actions">
+        ${action('capture-screen', '抓取当前画面')}${action('run-ab', '对比开关前后性能')}
       </div>
-    `;
-
-    const twPinCardHtml = `
-      <div style="padding:12px;background:#152234;border:1px solid #2e4b73;border-radius:8px;display:flex;flex-direction:column;gap:8px;">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
-          <div>
-            <strong style="color:#7dd3fc;">🔢 同 Wi-Fi 6 位 PIN 码直连电脑 TavernWeave (推荐 · 手机免装后端插件)</strong>
-            <div style="color:#94a3b8;font-size:12px;margin-top:2px;">在电脑运行 TW 的 <code>oce-lan-bridge.mjs serve</code> 获取 6 位数字 PIN 码，填入下方即可把实机截图、日志与性能发热对比直传电脑。</div>
-          </div>
-          <span style="padding:2px 9px;border-radius:999px;font-size:11.5px;background:${tw.connected ? 'rgba(34,197,94,0.18)' : 'rgba(148,163,184,0.15)'};color:${tw.connected ? '#86efac' : '#cbd5e1'};border:1px solid ${tw.connected ? 'rgba(34,197,94,0.45)' : 'rgba(148,163,184,0.3)'};">
-            ${tw.connected ? `🟢 已配对 PC (${tw.hostIp}:${tw.port})` : '⚪ 未连接 PC 接收台'}
-          </span>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-          <input id="st-oce-pin-input" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位数字 PIN 码" value="${tw.pin || ''}"
-            style="width:165px;padding:6px 10px;border-radius:6px;border:1px solid #3b5578;background:#0b1220;color:#f8fafc;font-family:monospace;font-size:14px;letter-spacing:2px;" />
-          <input id="st-oce-host-hint" type="text" placeholder="可选: 电脑 IP (同网自动扫不到时填)" value="${tw.hostIp || rememberedHost}"
-            style="flex:1 1 190px;padding:6px 10px;border-radius:6px;border:1px solid #2b3c54;background:#0b1220;color:#cbd5e1;font-size:12px;" />
-          ${
-            tw.connected
-              ? `<button data-act="tw-disconnect" style="cursor:pointer;padding:6px 12px;border-radius:6px;border:1px solid #ef4444;background:rgba(239,68,68,0.16);color:#fca5a5;font-weight:600;">⏹ 断开配对</button>`
-              : `<button data-act="tw-pair" style="cursor:pointer;padding:6px 14px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.20);color:#bae6fd;font-weight:700;">🔗 PIN 码配对</button>`
-          }
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding-top:2px;">
-          <button data-act="capture-screen" style="cursor:pointer;padding:6px 11px;border-radius:6px;border:1px solid #60a5fa;background:rgba(59,130,246,0.16);color:#bfdbfe;font-weight:600;">📸 抓拍当前实机画面${tw.connected ? '并回传 PC' : ''}</button>
-          <button data-act="run-ab" ${abRunning ? 'disabled' : ''} style="cursor:pointer;padding:6px 11px;border-radius:6px;border:1px solid #34d399;background:rgba(16,185,129,0.16);color:#a7f3d0;font-weight:600;">
-            ${abRunning ? '⏳ 正在自动采样对比中 (~4秒)...' : `🔥 一键对比 OCE 开启前后性能与发热${tw.connected ? ' (直传 PC)' : ''}`}
-          </button>
-        </div>
-        ${pairStatusMsg ? `<div style="font-size:12px;color:#93c5fd;">${pairStatusMsg}</div>` : ''}
-        ${
-          ab
-            ? `<div style="padding:8px 10px;background:#0a101b;border:1px solid #263850;border-radius:6px;font-size:12px;color:#cbd5e1;">
-                <strong style="color:#6ee7b7;">✅ 最新实机 A/B 对比结果：</strong>
-                总 DOM <code>${ab.nativeOff.totalDomNodes} → ${ab.oceOn.totalDomNodes} (${ab.deltas.domNodesDeltaPct ?? 0}%)</code> ｜
-                存活 Iframe <code>${ab.nativeOff.liveIframes} → ${ab.oceOn.liveIframes}</code> ｜
-                平均帧率 <code>${ab.nativeOff.avgFps} → ${ab.oceOn.avgFps} FPS</code> ｜
-                发热负载指数 <code>${ab.nativeOff.thermalLoadScore} → ${ab.oceOn.thermalLoadScore} (${ab.deltas.thermalLoadDeltaPct ?? 0}%)</code> ｜
-                机身热状态 <code>${ab.oceOn.thermalStatusEnd}</code>
-              </div>`
-            : ''
-        }
-      </div>
-    `;
-
-    const lanSectionHtml = lanState.available
-      ? `
-        <div style="padding:12px;background:#182130;border:1px solid #2d3f59;border-radius:8px;">
-          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
-            <div>
-              <strong style="color:#38bdf8;">📶 局域网 Wi-Fi 远程调试服务 (Server Plugin 已就绪)</strong>
-              <div style="color:#8b9bb4;font-size:12px;margin-top:2px;">无需修改 ST listen/whitelist 配置，同一 Wi-Fi 下的电脑浏览器或 AGY 终端可直连读取实时日志。</div>
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;">
-              <button data-act="toggle-lan" style="cursor:pointer;padding:6px 12px;border-radius:6px;border:1px solid ${lanState.lanEnabled ? '#ef4444' : '#22c55e'};background:${lanState.lanEnabled ? 'rgba(239,68,68,0.16)' : 'rgba(34,197,94,0.16)'};color:${lanState.lanEnabled ? '#fca5a5' : '#86efac'};font-weight:700;">
-                ${lanState.lanEnabled ? '⏹️ 关闭局域网远程调试' : '🚀 开启局域网 Wi-Fi 远程调试'}
-              </button>
-              <button data-act="rotate-token" style="cursor:pointer;padding:6px 10px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#cbd5e1;font-size:12px;">🔄 换配对码</button>
-            </div>
-          </div>
-          ${
-            lanState.lanEnabled
-              ? `<div style="margin-top:10px;padding:10px;background:#0b0f17;border:1px solid #253347;border-radius:6px;font-family:monospace;font-size:12px;">
-                  <div style="color:#86efac;margin-bottom:4px;">✅ 已在 0.0.0.0:${lanState.port} 开启 (6 位数字 PIN 配对码: <strong style="font-size:14px;letter-spacing:1.5px;">${lanState.token}</strong>) · 电脑运行 <code>node oce-lan-bridge.mjs connect --pin ${lanState.token}</code> 或打开：</div>
-                  ${(lanState.lanUrls || []).map((u) => `<div style="margin:3px 0;"><a href="${u}" target="_blank" rel="noreferrer" style="color:#38bdf8;text-decoration:underline;">${u}</a></div>`).join('')}
-                  <div style="margin-top:6px;color:#94a3b8;">终端/AGY 直连拉取 JSON: <code>curl "${(lanState.apiBundleUrls && lanState.apiBundleUrls[0]) || ''}"</code></div>
-                </div>`
-              : ''
-          }
-        </div>
-      `
-      : `
-        <div style="padding:10px 12px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.35);border-radius:8px;color:#fcd34d;font-size:12px;">
-          <strong>📦 当前为纯前端离线诊断模式</strong>（未检测到后端 <code>plugins/st-stage-host</code> 或 <code>enableServerPlugins: false</code>）。
-          本地环形日志缓冲、自动瓶颈分析与一键导出脱敏 JSON 诊断包均<strong>完全可用</strong>！
-        </div>
-      `;
-
+      <p class="oce-sub">对比期间会临时开关超频并采集截图。已连接的旧版接收器或本地后端可能收到这些文件。</p>${report}`;
+    const server = !lan ? action('probe-server', '连接可选后端并同步诊断日志')
+      : !lan.available ? '<p class="oce-sub">纯前端离线诊断模式 · TW 电脑诊断台可独立使用。</p>'
+      : `<p class="oce-sub">酒馆后端已就绪 · 同网调试${lan.lanEnabled ? '已开启' : '未开启'}</p>
+        <div class="oce-actions">${action('toggle-lan', lan.lanEnabled ? '关闭同网调试' : '开启同网调试')}${action('rotate-token', '更换配对码')}${action('stop-server-sync', '停止同步日志')}</div>
+        ${lan.lanEnabled ? '<p>调试端口 ' + escape(lan.port) + ' · 配对码 ' + escape(lan.token) + '</p>' +
+          (lan.lanUrls || []).filter(u => /^https?:\/\//.test(u)).map(u => '<a href="' + escape(u) + '" target="_blank" rel="noreferrer">' + escape(u) + '</a>').join('<br>') : ''}`;
     card.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #253044;padding-bottom:10px;">
-        <div style="font-weight:700;font-size:15px;">📡 酒馆超频引擎 (OCE) × TavernWeave 同网联调 &amp; 性能发热诊断</div>
-        <button data-act="close" style="cursor:pointer;background:transparent;border:1px solid #334155;color:#cbd5e1;border-radius:6px;padding:4px 10px;">✕ 关闭</button>
+      <div class="oce-feature">
+        <div class="oce-feature-title">${icon(tw.connected ? 'link' : 'desktop')}
+          <div><h3>${tw.connected ? '已连接电脑' : '连接电脑诊断台'}</h3>
+          <p>${tw.connected ? escape(tw.hostIp) + ' · 端口 ' + tw.port :
+            '在电脑打开 TW 诊断台，开启接收后输入配对码。'}</p></div>
+        </div>
+        ${tw.connected ? `
+          <div class="oce-actions">${action('check-life', icon('wave-square') + '前端体检', 'oce-primary')}${action('tw-disconnect', '断开连接')}</div>
+          <p class="oce-sub">${tw.statsOnly ? '仅同步性能数字。体检报告由你手动发送，不含聊天、脚本和截图。' : '旧版调试连接已开启，可传送日志、截图和调试指令。'}</p>
+        ` : `
+          <form class="oce-pair-form">
+            <label>电脑地址<input id="st-oce-host-hint" aria-label="电脑地址" type="text" value="${escape(address)}" placeholder="同机可留空" inputmode="decimal" autocomplete="off"></label>
+            <label>六位配对码<input id="st-oce-pin-input" type="password" aria-label="电脑端配对码" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 位数字"></label>
+            <button type="submit" class="oce-primary" data-act="tw-pair">${icon('link')}配对电脑</button>
+          </form>
+          <p class="oce-sub">${legacy ? '旧版连接可发送日志、截图和调试指令。仅连接自己开启的调试服务。' :
+            '同机只填配对码。手机请连接同一 Wi-Fi，并填写电脑显示的地址。'}</p>
+        `}
+        <p role="status" class="oce-pair-result${problem ? ' oce-error' : ''}" data-pair-result>${escape(message)}</p>
       </div>
-
-      ${cloudNoticeHtml}
-      ${twPinCardHtml}
-      ${lanSectionHtml}
-
-      <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;padding:8px 12px;background:#181f2c;border-radius:8px;font-size:12px;">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-          <input type="checkbox" data-act="toggle-redact" ${agent.privacy.redactChatText ? 'checked' : ''} />
-          <span>默认脱敏 RP 聊天正文 (仅保留长度与标签骨架 <code>&lt;tag&gt;...&lt;/tag&gt;</code>)</span>
-        </label>
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:#fbbf24;">
-          <input type="checkbox" data-act="toggle-raw" ${agent.privacy.includeRawSnippets ? 'checked' : ''} />
-          <span>深度正则排障: 附带截断原始片段 (API Key 仍强制擦除)</span>
-        </label>
-      </div>
-
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;font-family:monospace;font-size:12px;">
-        <div style="background:#0e131c;padding:8px 10px;border-radius:6px;border:1px solid #222d3f;">FPS: <strong>${bundle.perfMetrics.fps ?? '--'}</strong></div>
-        <div style="background:#0e131c;padding:8px 10px;border-radius:6px;border:1px solid #222d3f;">.mes 楼层: <strong>${bundle.perfMetrics.domMesCount}</strong></div>
-        <div style="background:#0e131c;padding:8px 10px;border-radius:6px;border:1px solid #222d3f;">活跃 Iframe: <strong>${bundle.perfMetrics.activeIframes}</strong></div>
-        <div style="background:#0e131c;padding:8px 10px;border-radius:6px;border:1px solid #222d3f;">LongTasks: <strong>${bundle.perfMetrics.longTaskCount}</strong></div>
-        <div style="background:#0e131c;padding:8px 10px;border-radius:6px;border:1px solid #222d3f;">缓冲日志: <strong>${bundle.logs.length}</strong></div>
-      </div>
-
-      ${
-        hints.length > 0
-          ? `<div style="display:flex;flex-direction:column;gap:6px;">
-              ${hints
-                .map(
-                  (h) => `<div style="padding:7px 10px;background:#1a2130;border-left:3px solid ${h.severity === 'critical' ? '#ef4444' : '#f59e0b'};border-radius:5px;font-size:12px;">
-                    <strong>[${h.severity.toUpperCase()}] ${h.title}</strong> — ${h.detail}
-                  </div>`
-                )
-                .join('')}
-            </div>`
-          : ''
-      }
-
-      <div style="max-height:210px;overflow-y:auto;background:#080b10;border:1px solid #222d3f;border-radius:6px;padding:8px;font-family:monospace;font-size:11px;">
-        ${
-          recentLogs.length
-            ? recentLogs
-                .map(
-                  (l) =>
-                    `<div style="padding:2px 0;border-bottom:1px solid rgba(255,255,255,0.04);color:${l.level === 'ERROR' ? '#f87171' : l.level === 'WARN' ? '#fbbf24' : '#cbd5e1'};">[${l.level}/${l.category}]${l.mesid != null ? `[#${l.mesid}]` : ''} ${String(l.message).replace(/</g, '&lt;')}</div>`
-                )
-                .join('')
-            : '<div style="color:#64748b;">暂无异常或性能告警记录。</div>'
-        }
-      </div>
-
-      <div style="display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;padding-top:4px;">
-        <button data-act="copy-ai" style="cursor:pointer;padding:7px 13px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.15);color:#7dd3fc;font-weight:600;">📋 复制 AI 排障摘要</button>
-        <button data-act="download-json" style="cursor:pointer;padding:7px 13px;border-radius:6px;border:1px solid #22c55e;background:rgba(34,197,94,0.16);color:#86efac;font-weight:700;">📥 下载脱敏诊断包 (.json)</button>
-      </div>
-    `;
+      <div class="oce-mini-metrics">${metrics
+        .map(([label,key]) => '<div><span>' + label + '</span><b>' + escape(perf[key] ?? '—') + '</b></div>').join('')}</div>
+      <details class="oce-disclosure" data-section="local">
+        <summary>本机诊断与日志 <small>${bundle.logs.length} 条</small></summary>
+        <p class="oce-sub">云酒馆或无法直连时，可导出本机诊断包。分享前请检查文件内容。</p>
+        <label class="oce-check"><input type="checkbox" data-act="toggle-redact"${checked(agent.privacy.redactChatText)}>隐藏聊天正文，只留长度和标签结构</label>
+        <label class="oce-check"><input type="checkbox" data-act="toggle-raw"${checked(agent.privacy.includeRawSnippets)}>附带截断的原始片段，可能含私人内容</label>
+        ${(bundle.bottleneckHints || []).map(h => '<p class="oce-warning">' + escape(h.title) + ' · ' + escape(h.detail) + '</p>').join('')}
+        <div class="oce-log">${bundle.logs.slice(-60).map(l =>
+          '<div>[' + escape(l.level) + '/' + escape(l.category) + '] ' + (l.mesid != null ? '#' + escape(l.mesid) + ' ' : '') + escape(l.message) + '</div>').join('') || '暂无记录'}</div>
+        <div class="oce-actions">${action('copy-ai', '复制排障摘要')}${action('download-json', '导出本机诊断包')}</div>
+      </details>
+      <details class="oce-disclosure" data-section="advanced"${tw.connected && tw.statsOnly ? ' hidden' : ''}>
+        <summary>高级调试工具</summary>
+        ${tw.connected ? '' : `<label class="oce-check"><input type="checkbox" data-act="legacy"${checked(legacy)}>允许配对旧版日志接收器（支持截图和指令）</label>`}
+        ${legacyTools}${server}
+      </details>`;
+    for (const el of card.querySelectorAll?.('details') || []) el.open = open.includes(el.dataset.section);
   }
 
-  renderModalContent();
-
-  card.addEventListener('click', async (ev) => {
-    const target = ev.target?.closest ? ev.target.closest('[data-act]') : ev.target;
-    const act = target?.getAttribute?.('data-act') || target?.dataset?.act;
-    if (!act) return;
-
-    if (act === 'close') {
-      overlay.remove();
+  async function pair() {
+    if (busy || disposed) return;
+    const input = card.querySelector('#st-oce-pin-input');
+    const pin = input?.value?.trim() || '';
+    address = card.querySelector('#st-oce-host-hint')?.value?.trim() || '';
+    const button = card.querySelector('[data-act="tw-pair"]');
+    if (!/^\d{6}$/.test(pin)) {
+      notice('请输入电脑显示的 6 位数字。', true);
+      input?.focus();
       return;
     }
-    if (act === 'tw-pair') {
-      const pinEl = card.querySelector('#st-oce-pin-input');
-      const hostEl = card.querySelector('#st-oce-host-hint');
-      const pinVal = pinEl?.value?.trim() || '';
-      const hostVal = hostEl?.value?.trim() || '';
-      pairStatusMsg = '🔍 正在同一 Wi-Fi 网段探测匹配 PIN 码的电脑接收台...';
-      renderModalContent();
-      try {
-        const paired = await agent.pairWithTwHub({ pin: pinVal, hostHint: hostVal });
-        pairStatusMsg = `✅ 配对成功！已连接电脑接收台 ${paired.hubUrl}`;
-      } catch (err) {
-        pairStatusMsg = `❌ ${err.message}`;
+    pairing = new AbortController();
+    button.disabled = true;
+    busy = true;
+    notice('正在连接电脑…');
+    try {
+      await agent.pairWithTwHub({ pin, hostHint: address, requireStatsOnly: !legacy, signal: pairing.signal });
+      message = '';
+      if (!disposed) {
+        render();
+        card.querySelector('[data-act="check-life"]')?.focus({ preventScroll: true });
+        lifecycle.update();
       }
-      renderModalContent();
-      return;
+    } catch (err) {
+      if (!disposed) { notice(err.message, true); input?.select?.(); }
+    } finally {
+      pairing = null;
+      busy = false;
+      button.disabled = false;
     }
+  }
+  card.addEventListener('submit', ev => { ev.preventDefault(); void pair(); });
+  card.addEventListener('click', async ev => {
+    const button = ev.target.closest('button[data-act]');
+    const act = button?.dataset.act;
+    if (!act || busy || act === 'tw-pair') return;
+    if (act === 'check-life') { show('lifecycle'); return; }
     if (act === 'tw-disconnect') {
       agent.disconnectTwHub();
-      pairStatusMsg = '已断开与电脑接收台的配对。';
-      renderModalContent();
+      notice('已断开连接。');
+      render();
+      lifecycle.update();
       return;
     }
-    if (act === 'capture-screen') {
-      pairStatusMsg = '📸 正在抓拍当前实机视口画面...';
-      renderModalContent();
-      const shot = await agent.captureAndSendScreenshot();
-      pairStatusMsg = shot.ok
-        ? `✅ 已抓拍实机画面 (${shot.width}×${shot.height})${agent.twHub?.connected ? ' 并已实时传回电脑！' : '（配对电脑后可自动回传 PNG）'}`
-        : `❌ 截图失败: ${shot.error || '未知原因'}`;
-      renderModalContent();
-      return;
-    }
-    if (act === 'run-ab') {
-      abRunning = true;
-      pairStatusMsg = '🔥 正在自动执行「OCE 开启 vs 原版酒馆」滑动采样与发热负载对比...';
-      renderModalContent();
-      try {
+    busy = true;
+    button.disabled = true;
+    try {
+      if (act === 'copy-ai') {
+        if (!agent.win?.navigator?.clipboard?.writeText) throw new Error('无法使用剪贴板，请改用导出。');
+        await agent.win.navigator.clipboard.writeText(formatAiTroubleshootingSummary(agent.exportDiagnosticBundle()));
+        notice('排障摘要已复制。');
+      } else if (act === 'download-json') {
+        agent.downloadDiagnosticBundle();
+      } else if (act === 'capture-screen') {
+        const shot = await agent.captureAndSendScreenshot();
+        notice(shot.ok ? '已采集画面。' : '未能采集画面。', !shot.ok);
+      } else if (act === 'run-ab') {
+        notice('正在对比性能…');
         await agent.runAndSendAbComparison({ phaseDurationMs: 1400 });
-        pairStatusMsg = `✅ 开启前后性能与发热 A/B 对比完成${agent.twHub?.connected ? '（完整报告与前后对比截图已传回电脑！）' : '！'}`;
-      } catch (err) {
-        pairStatusMsg = `❌ A/B 测速失败: ${err.message}`;
-      } finally {
-        abRunning = false;
+        notice('已完成性能对比。');
+        render();
+      } else if (act === 'stop-server-sync') {
+        agent.disconnectServerPlugin();
+        lan = null;
+        notice('已停止向可选后端同步日志。');
+        render();
+      } else if (act === 'probe-server') {
+        lan = await agent.probeServerPlugin();
+        render();
+      } else if (act === 'toggle-lan' || act === 'rotate-token') {
+        const state = await agent.toggleLanServer({ enabled: act === 'toggle-lan' ? !lan.lanEnabled : !!lan.lanEnabled, rotateToken: act === 'rotate-token' });
+        lan = { available: true, ...state };
+        render();
       }
-      renderModalContent();
-      return;
-    }
-    if (act === 'download-json') {
-      agent.downloadDiagnosticBundle();
-      return;
-    }
-    if (act === 'copy-ai') {
-      const summary = formatAiTroubleshootingSummary(agent.exportDiagnosticBundle());
-      if (agent.win?.navigator?.clipboard?.writeText) {
-        await agent.win.navigator.clipboard.writeText(summary);
-      }
-      return;
-    }
-    if (act === 'toggle-lan') {
-      await agent.flush();
-      const updated = await agent.toggleLanServer({ enabled: !lanState.lanEnabled });
-      lanState = { available: true, ...updated };
-      renderModalContent();
-      return;
-    }
-    if (act === 'rotate-token') {
-      const updated = await agent.toggleLanServer({ enabled: Boolean(lanState.lanEnabled), rotateToken: true });
-      lanState = { available: true, ...updated };
-      renderModalContent();
+    } catch (err) { notice(err.message || '操作失败，请重试。', true); }
+    finally { busy = false; button.disabled = false; }
+  });
+  card.addEventListener('change', ev => {
+    const act = ev.target.dataset.act;
+    if (act === 'toggle-redact') agent.setPrivacyOptions({ redactChatText: ev.target.checked });
+    if (act === 'toggle-raw') agent.setPrivacyOptions({ includeRawSnippets: ev.target.checked });
+    if (act === 'legacy') {
+      legacy = ev.target.checked;
+      notice(legacy ? '已允许旧版日志与指令连接。' : '仅配对统计窗口。', legacy);
     }
   });
-
-  card.addEventListener('change', (ev) => {
-    const act = ev.target?.getAttribute?.('data-act') || ev.target?.dataset?.act;
-    if (act === 'toggle-redact') {
-      agent.setPrivacyOptions({ redactChatText: Boolean(ev.target.checked) });
-      renderModalContent();
-    } else if (act === 'toggle-raw') {
-      agent.setPrivacyOptions({ includeRawSnippets: Boolean(ev.target.checked) });
-      renderModalContent();
+  agent.resetLifecycle = lifecycle.reset;
+  agent.onTwDisconnect = msg => {
+    if (!disposed) { notice(msg, true); render(); lifecycle.update(); }
+  };
+  const dispose = () => {
+    disposed = true;
+    clearInterval(refreshTimer);
+    pairing?.abort();
+    lifecycle.cancel();
+    if (agent.resetLifecycle === lifecycle.reset) {
+      agent.resetLifecycle = null;
+      agent.onTwDisconnect = null;
+      agent.closeDiagnostics = null;
     }
-  });
+  };
+  agent.closeDiagnostics = close;
+  return {
+    dispose,
+    show(tab) {
+      card.hidden = tab !== 'tw';
+      lifecycle.root.hidden = tab !== 'lifecycle';
+      lifecycle.update();
+      clearInterval(refreshTimer);
+      if (!card.hidden) {
+        if (!card.innerHTML) render();
+        refreshNumbers();
+        refreshTimer = setInterval(refreshNumbers, 1500);
+        refreshTimer.unref?.();
+      }
+    },
+  };
+}
 
-  overlay.appendChild(card);
-  const mountTarget = options.container || doc.body || doc.documentElement;
-  if (mountTarget && typeof mountTarget.appendChild === 'function') {
-    mountTarget.appendChild(overlay);
+export async function renderDiagnosticsModal(agent, options = {}) {
+  const host = agent.getHost?.();
+  const tab = options.initialTab === 'lifecycle' ? 'lifecycle' : 'tw';
+  if (host?.openSettings && !options.container) return host.openSettings(tab);
+  const doc = options.documentObj || agent.doc;
+  agent.closeDiagnostics?.();
+  const overlay = doc.createElement('div');
+  overlay.id = 'st-stage-telemetry-modal';
+  overlay.className = 'st-sp-modal-overlay';
+  const dialog = doc.createElement('div');
+  dialog.className = 'st-sp-modal-dialog st-sp-modal-body';
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-label', 'OCE 诊断');
+  const initialLan = await agent.probeServerPlugin();
+  const close = () => { views.dispose(); overlay.remove(); };
+  const views = createDiagnosticViews(agent, { container: dialog, show: key => views.show(key), close, initialLan });
+  for (const [key, label] of [['tw', 'TW 互联'], ['lifecycle', '前端体检'], ['close', '关闭']]) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', () => key === 'close' ? close() : views.show(key));
+    dialog.appendChild(button);
   }
+  views.show(tab);
+  overlay.appendChild(dialog);
+  (options.container || doc.body).appendChild(overlay);
   return overlay;
 }

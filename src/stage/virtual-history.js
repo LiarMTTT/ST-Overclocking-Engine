@@ -1,18 +1,11 @@
 /**
  * @file src/stage/virtual-history.js
- * ST-Overclocking Engine v0.5.0 — Native `#chat` In-Place 3-Zone Viewport Sliding Window
- * (`Active` <-> `Frozen` <-> `Unloaded`) & Dual-Layer Finger Scroll-Anchor Lock Engine.
- *
- * Architectural design:
- * - Zero fake `.st-vh-card` DOM: every visible floor is a 100% genuine native SillyTavern `.mes`
- *   mounted directly inside `#chat` via `bridge.addOneMessage()`, preserving full screen-to-body
- *   bubble width, avatars, action buttons, SillyDroid Glass theme, and TavernHelper / 双马尾 /
- *   浪潮 / MVU / UniPhone frontend rendering!
+ * ST-Overclocking Engine — virtualize native SillyTavern messages within the existing chat.
+ * Keep the live tail, pinned messages and editors even when the viewport is far away.
  * - Three-zone lifecycle driven by `#chat` scroll position:
  *   1. Active Zone (`[activeStart .. activeEnd]` + pinned floors): live `.mes` & live `<iframe>`s.
  *   2. Frozen Zone (`freezePad` floors just outside Active Zone): `.mes.st-oce-frozen` with
- *      `content-visibility: auto` + locked `contain-intrinsic-size`, zero off-screen paint cost
- *      and 0ms instant thumb flick-back.
+ *      content-visibility and an intrinsic size hint. Scripts can keep running off screen.
  *   3. Unloaded Zone (`< mountStart` above and `> mountEnd` below): exact outer height
  *      (`rect.height + marginTop + marginBottom + chatRowGap`) recorded in `FenwickHeightIndex`,
  *      iframes blanked & released (`about:blank`), and cumulative height absorbed 1:1 into
@@ -27,6 +20,7 @@
 
 import { escapeHtmlBasic } from '../core/st-bridge.js';
 import {
+  isEditingFloor,
   getDirectMesChildren,
   withSortedFirstInsertion,
   releaseMesIframes,
@@ -262,6 +256,9 @@ export function createVirtualHistory({
 }) {
   const heightIndex = new FenwickHeightIndex(0, estimatedItemHeight);
   const observedMesSet = new WeakSet();
+  const gapSpacers = [];
+  let mountedMessages = new WeakMap();
+  let idObserver = null;
 
   let cutoffIndex = 0;
   let activeStart = 0;
@@ -271,6 +268,7 @@ export function createVirtualHistory({
   let frozenCount = 0;
   let maxAnchorDriftPx = 0;
   let enabled = false;
+  let swipeRefreshPending = false;
   let isSyncingDom = false;
 
   let topSpacerEl = null;
@@ -382,6 +380,7 @@ export function createVirtualHistory({
   function unobserveMesNode(mesEl) {
     if (!mesEl || !resizeObserver) return;
     try {
+      observedMesSet.delete(mesEl);
       resizeObserver.unobserve(mesEl);
     } catch {
       // Ignore
@@ -485,10 +484,6 @@ export function createVirtualHistory({
     const fastStreamEl = chatEl.querySelector?.('#st-fast-stream') || null;
     if (bottomSpacerEl.parentNode !== chatEl) {
       chatEl.insertBefore(bottomSpacerEl, fastStreamEl);
-    } else if (fastStreamEl && bottomSpacerEl.nextSibling !== fastStreamEl) {
-      chatEl.insertBefore(bottomSpacerEl, fastStreamEl);
-    } else if (!fastStreamEl && chatEl.children[chatEl.children.length - 1] !== bottomSpacerEl) {
-      chatEl.appendChild(bottomSpacerEl);
     }
 
     setupResizeObserver();
@@ -549,14 +544,48 @@ export function createVirtualHistory({
     });
   }
 
+  // ST assigns sequential DOM ids after deleting, copying or moving a message.
+  // A virtual window has gaps. Follow the actual chat objects across renumbering.
+  function reconcileMessageIds(nodes, chat) {
+    if (!Array.isArray(chat)) return;
+    let positions;
+    for (const node of nodes) {
+      const message = mountedMessages.get(node);
+      if (!message || chat[Number(node.getAttribute('mesid'))] === message) continue;
+      positions ??= new Map(chat.map((item, index) => [item, index]));
+      const id = positions.get(message);
+      if (id === undefined) continue;
+      node.setAttribute('mesid', String(id));
+      const label = node.querySelector('.mesIDDisplay');
+      if (label) label.textContent = '#' + id;
+    }
+    if (positions) {
+      heightIndex.reset(chat.length);
+      pendingHydrateIds.clear();
+      tailWindow?.remapPinned?.(positions);
+    }
+  }
+
   function bindScrollContainer(scrollEl) {
     if (!scrollEl || boundScrollEl === scrollEl) return;
     unbindScrollContainer();
     boundScrollEl = scrollEl;
     boundScrollEl.addEventListener('scroll', onScroll, { passive: true });
+    const Observer = bridge.getWindow()?.MutationObserver;
+    if (Observer) {
+      idObserver = new Observer(records => {
+        if (!enabled || isSyncingDom || !records.some(r => r.target.parentNode === boundScrollEl &&
+          r.target.classList?.contains('mes') && r.oldValue !== r.target.getAttribute('mesid'))) return;
+        reconcileMessageIds(getDirectMesChildren(boundScrollEl), bridge.getChat());
+        onScroll();
+      });
+      idObserver.observe(scrollEl, { attributes: true, attributeOldValue: true, attributeFilter: ['mesid'], subtree: true });
+    }
   }
 
   function unbindScrollContainer() {
+    idObserver?.disconnect();
+    idObserver = null;
     if (boundScrollEl) {
       boundScrollEl.removeEventListener('scroll', onScroll);
       boundScrollEl = null;
@@ -571,10 +600,6 @@ export function createVirtualHistory({
 
   function onScroll() {
     if (!enabled || isSyncingDom) return;
-    const chatEl = bridge.getChatElement();
-    if (chatEl) {
-      liveAnchorSnapshot = captureFirstVisibleAnchor(chatEl);
-    }
     if (scrollRafId !== null) return;
     const win = bridge.getWindow();
     const req = win?.requestAnimationFrame
@@ -586,39 +611,45 @@ export function createVirtualHistory({
     });
   }
 
+  // Use one spacer per missing range, always before its next real floor.
+  // Only spacers move. In particular the true tail stays AFTER the historical gap.
   function updateSpacersFromMountedSet(chatLength, mountedIdSet) {
-    if (!topSpacerEl || !bottomSpacerEl) return { topPad: 0, bottomPad: 0 };
-    if (chatLength <= 0 || mountedIdSet.size === 0) {
-      topSpacerEl.style.height = '0px';
-      topSpacerEl.hidden = true;
-      bottomSpacerEl.style.height = '0px';
-      bottomSpacerEl.hidden = true;
-      return { topPad: 0, bottomPad: 0 };
+    if (!topSpacerEl || !bottomSpacerEl) return;
+    const chatEl = bridge.getChatElement();
+    const nodes = getDirectMesChildren(chatEl);
+    const setPad = (el, height, before) => {
+      const px = Math.max(0, Math.round(height * 100) / 100);
+      if (before && el.nextSibling !== before) chatEl.insertBefore(el, before);
+      if (el.style.height !== px + 'px') el.style.height = px + 'px';
+      if (el.hidden !== (px <= 0.5)) el.hidden = px <= 0.5;
+    };
+    const gaps = [];
+    let cursor = 0;
+    for (const node of nodes) {
+      const id = Number(node.getAttribute('mesid'));
+      if (!mountedIdSet.has(id) || id < cursor || id >= chatLength) continue;
+      if (cursor > 0 && cursor < id) gaps.push([heightIndex.getRangeSum(cursor, id - 1), node]);
+      cursor = id + 1;
     }
-
-    // Find lowest and highest contiguous window bounds, subtracting any pinned out-of-window floors
-    const effectiveStart = Math.max(0, Math.min(mountStart, chatLength - 1));
-    const effectiveEnd = Math.max(effectiveStart, Math.min(mountEnd, chatLength - 1));
-
-    let topPad = heightIndex.getOffsetTop(effectiveStart);
-    let bottomPad = heightIndex.getRangeSum(effectiveEnd + 1, chatLength - 1);
-
-    for (const id of mountedIdSet) {
-      if (id < effectiveStart) {
-        topPad -= heightIndex.getHeight(id);
-      } else if (id > effectiveEnd) {
-        bottomPad -= heightIndex.getHeight(id);
+    const first = Number(nodes[0]?.getAttribute('mesid'));
+    setPad(topSpacerEl, mountedIdSet.size && first > 0 ? heightIndex.getOffsetTop(first) : 0);
+    if (cursor && cursor < chatLength) gaps.push([heightIndex.getRangeSum(cursor, chatLength - 1), null]);
+    const last = gaps.pop();
+    setPad(bottomSpacerEl, last?.[0] ?? 0, last?.[1]);
+    if (!last?.[1]) {
+      const fast = chatEl.querySelector?.('#st-fast-stream') || null;
+      if (bottomSpacerEl.nextSibling !== fast) chatEl.insertBefore(bottomSpacerEl, fast);
+    }
+    while (gapSpacers.length > gaps.length) gapSpacers.pop().remove();
+    for (const [i, [height, before]] of gaps.entries()) {
+      if (!gapSpacers[i]) {
+        const gap = bridge.getDocument().createElement('st-oce-spacer');
+        gap.className = 'st-oce-spacer';
+        gap.setAttribute('aria-hidden', 'true');
+        gapSpacers.push(gap);
       }
+      setPad(gapSpacers[i], height, before);
     }
-
-    topPad = Math.max(0, Math.round(topPad * 100) / 100);
-    bottomPad = Math.max(0, Math.round(bottomPad * 100) / 100);
-
-    topSpacerEl.style.height = `${topPad}px`;
-    topSpacerEl.hidden = topPad <= 0.5;
-    bottomSpacerEl.style.height = `${bottomPad}px`;
-    bottomSpacerEl.hidden = bottomPad <= 0.5;
-    return { topPad, bottomPad };
   }
 
   function applyFreezeStateToMes(mesEl, mesId, shouldFreeze, chatGapPx = 0) {
@@ -659,6 +690,7 @@ export function createVirtualHistory({
     }
 
     const mesChildrenBefore = getDirectMesChildren(chatEl);
+    reconcileMessageIds(mesChildrenBefore, chat);
     let chatLength = Array.isArray(chat) ? chat.length : 0;
     if (chatLength === 0 && mesChildrenBefore.length > 0) {
       let maxId = -1;
@@ -688,6 +720,7 @@ export function createVirtualHistory({
       const id = Number(node.getAttribute('mesid'));
       if (!Number.isInteger(id) || id < 0 || id >= chatLength) continue;
       existingById.set(id, node);
+      mountedMessages.set(node, chat?.[id]);
       observeMesNode(node);
       const h = measureMesOuterHeight(node, chatGapPx);
       if (h > 0) {
@@ -766,6 +799,15 @@ export function createVirtualHistory({
     for (let id = nextMountStart; id <= nextMountEnd; id += 1) {
       desiredIds.add(id);
     }
+    // Native deleteLastMessage, swipe controls and stream processors use the
+    // last physical .mes. Keep its identity even while reading older messages.
+    desiredIds.add(chatLength - 1);
+    for (const [id, node] of existingById) {
+      if (!isEditingFloor(node)) continue;
+      pinnedSet.add(id);
+      if (id > 0) desiredIds.add(id - 1);
+      if (id + 1 < chatLength) desiredIds.add(id + 1);
+    }
     for (const pid of pinnedSet) {
       if (pid >= 0 && pid < chatLength) desiredIds.add(pid);
     }
@@ -794,10 +836,7 @@ export function createVirtualHistory({
       // 3. Unload floors outside `survivingIds` (recording final exact sub-pixel outer height right before removal!)
       for (const [id, node] of existingById.entries()) {
         if (!survivingIds.has(id)) {
-          const finalH = measureMesOuterHeight(node, chatGapPx);
-          if (finalH > 0) {
-            heightIndex.setHeight(id, finalH);
-          }
+          // Height was read in the initial measurement pass, before any DOM mutations.
           unobserveMesNode(node);
           releaseMesIframes(node);
           node.remove();
@@ -809,36 +848,31 @@ export function createVirtualHistory({
       const sortedDesired = [...desiredIds].sort((a, b) => a - b);
       const runGuarded = tailWindow?.runWithInternalMountGuard || ((fn) => fn());
       const newlyMountedIds = [];
+      const surviving = [...existingById];
+      let cursor = 0;
+      const fast = chatEl.querySelector?.('#st-fast-stream') || null;
 
       runGuarded(() => {
         for (const id of sortedDesired) {
           if (existingById.has(id) || !Array.isArray(chat) || !chat[id]) continue;
 
-          // Find next higher mounted `.mes` sibling (or bottomSpacerEl)
-          const currentMesNodes = getDirectMesChildren(chatEl);
-          const nextHigher = currentMesNodes.find((el) => Number(el.getAttribute('mesid')) > id)
-            || (bottomSpacerEl?.parentNode === chatEl ? bottomSpacerEl : null);
-
-          withSortedFirstInsertion(chatEl, id, nextHigher, () => {
-            bridge.addOneMessage(chat[id], {
-              type: 'normal',
-              forceId: id,
-              scroll: false,
-            });
-          });
-
-          const newlyMounted = getDirectMesChildren(chatEl).find((el) => Number(el.getAttribute('mesid')) === id) || null;
-          if (newlyMounted) {
+          while (cursor < surviving.length && surviving[cursor][0] < id) cursor++;
+          const nextHigher = surviving[cursor]?.[1] || fast;
+          const result = withSortedFirstInsertion(chatEl, id, nextHigher, () =>
+            bridge.addOneMessage(chat[id], { type: 'normal', forceId: id, scroll: false, showSwipes: false }));
+          const newlyMounted = result?.[0] || result || chatEl.querySelector('.mes[mesid="' + id + '"]');
+          if (newlyMounted?.parentNode === chatEl) {
             existingById.set(id, newlyMounted);
+            mountedMessages.set(newlyMounted, chat[id]);
             newlyMountedIds.push(id);
             observeMesNode(newlyMounted);
-            const initH = measureMesOuterHeight(newlyMounted, chatGapPx);
-            if (initH > 0) {
-              heightIndex.setHeight(id, initH);
-            }
           }
         }
       });
+      for (const id of newlyMountedIds) {
+        const h = measureMesOuterHeight(existingById.get(id), chatGapPx);
+        if (h > 0) heightIndex.setHeight(id, h);
+      }
 
       // 5. Apply Active vs Frozen CSS state (`content-visibility: auto` on Frozen buffer)
       activeStart = nextActiveStart;
@@ -851,14 +885,21 @@ export function createVirtualHistory({
         const isActive = (id >= activeStart && id <= activeEnd) || pinnedSet.has(id);
         const shouldFreeze = !isActive;
         if (shouldFreeze) nextFrozenCount += 1;
+        if (node.classList.contains('last_mes') !== (id === chatLength - 1)) {
+          node.classList.toggle('last_mes', id === chatLength - 1);
+        }
         applyFreezeStateToMes(node, id, shouldFreeze, chatGapPx);
       }
       frozenCount = nextFrozenCount;
 
-      // Keep `last_mes` class accurate if floor `chatLength - 1` is mounted
-      const lastNode = existingById.get(chatLength - 1);
-      if (lastNode) {
-        lastNode.classList.add('last_mes');
+      // ST 1.18+ indexes the swipe buttons by firstDisplayedId + DOM index.
+      // Let the retained tail keep its native controls across a historical gap.
+      const contiguous = existingById.size > 0 &&
+        existingById.size === chatLength - Math.min(...existingById.keys());
+      if (!contiguous) swipeRefreshPending = true;
+      else if (newlyMountedIds.length || swipeRefreshPending) {
+        swipeRefreshPending = false;
+        bridge.refreshSwipeButtons?.();
       }
 
       // Ensure top & bottom spacers stay at exact start/end positions inside `#chat`
@@ -935,6 +976,7 @@ export function createVirtualHistory({
   }
 
   function resetAll() {
+    mountedMessages = new WeakMap();
     activeStart = 0;
     activeEnd = -1;
     mountStart = 0;
@@ -955,10 +997,11 @@ export function createVirtualHistory({
   }
 
   function scrollToFloor(mesId) {
+    if (!enabled || (typeof mesId !== 'number' && (typeof mesId !== 'string' || !mesId.trim()))) return false;
     const chat = bridge.getChat();
     const chatLen = Array.isArray(chat) ? chat.length : heightIndex.count;
     const id = Number(mesId);
-    if (!Number.isInteger(id) || id < 0 || id >= Math.max(1, chatLen)) return false;
+    if (!Number.isInteger(id) || id < 0 || id >= chatLen) return false;
 
     const scrollBox = getScrollContainer();
     if (!scrollBox) return false;
@@ -980,7 +1023,7 @@ export function createVirtualHistory({
       liveAnchorSnapshot = captureFirstVisibleAnchor(chatEl);
       return true;
     }
-    return true;
+    return false;
   }
 
   function enable(initialCutoff = cutoffIndex) {
@@ -994,6 +1037,8 @@ export function createVirtualHistory({
 
   function disable() {
     enabled = false;
+    unbindScrollContainer();
+    while (gapSpacers.length) gapSpacers.pop().remove();
     liveAnchorSnapshot = null;
     if (hydrateTimer !== null) {
       clearTimeout(hydrateTimer);
@@ -1003,6 +1048,7 @@ export function createVirtualHistory({
     const chatEl = bridge.getChatElement();
     if (chatEl) {
       for (const node of getDirectMesChildren(chatEl)) {
+        unobserveMesNode(node);
         node.classList.remove('st-oce-frozen');
         if (node.style && node.style.containIntrinsicSize) {
           node.style.containIntrinsicSize = '';

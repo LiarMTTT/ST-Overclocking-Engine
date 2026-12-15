@@ -1,5 +1,7 @@
 # ST-StageHost v0.2.0 Full-Stack Benchmark Report (UniPhone v1.2.5 + TavernHelper v4.13 + ST-Prompt-Template v1.17.10 + MVU)
 
+> 历史测试记录。下列数字只适用于 v0.2.0 当时的配置、脚本和测试样本。0.6.0 的原生视口、流式预览和诊断逻辑已变更，性能对比需在同一环境重新测量。
+
 ## Part 1 — Full 4-Plugin Heavyweight Playtime Stack Head-to-Head (300-Floor Save + 80-Chunk Stream + 29 UniPhone Apps)
 
 | ST Version | 300-Floor Cold Load (Native → Stage) | 80-Chunk Stream CPU (Native → Stage) | Per-Chunk Max Latency | Retained JS Heap (GC) | `#sheld` DOM Nodes | 29-App Sweep Time |

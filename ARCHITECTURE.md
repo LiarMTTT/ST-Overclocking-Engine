@@ -1,52 +1,44 @@
-# ST-StageHost 架构设计规范 (`ARCHITECTURE.md`)
+# OCE 0.6.0 运行结构
 
-## 1. 设计红线与上游源码契约
+## 启动与配置
 
-基于对 `SillyTavern` (`v1.14.0` / `v1.18.0` / `v1.19.1`) 与 `JS-Slash-Runner` (`TavernHelper v4.13.0`) 的源码级核验，`st-stage-host` 严格遵守以下不变量：
+SillyTavern 根据 `manifest.json` 加载 `index.js` 和 `style.css`。`createStageHost` 串联酒馆接口、视口渲染、流式预览、硬件档位与管理面板。单例入口为 `window.STOverclockingEngine`，兼容 `window.STStageHost`。`src/core/st-bridge.js` 提供宿主引用和测试注入点，主聊天容器必须与主题预览中的同名元素区分。
 
-1. **零核心补丁 (Zero-Core-Patch) & 零构建 (Zero-Build ES2022)**
-   - 不修改 `public/script.js`、`public/index.html` 或任何官方文件。
-   - `public/script.js` 未导出 `class StreamingProcessor`，但导出了动态 `export let streamingProcessor = null;` 以及 `export let chat = [];`。`src/core/st-bridge.js` 通过 **ES Module Namespace 对象属性实时读取** `scriptModule.streamingProcessor` 与 `scriptModule.chat`，确保每次生成与切换角色 (`CHAT_CHANGED`) 时始终拿到最新活绑定。
-2. **原生 DOM 祖先路径不可变性 (`body > #sheld > #chat > .mes`)**
-   - `TavernHelper` 强依赖 `$('#chat > .mes')` 与 `$('#chat > .mes[mesid = "..."]').find('div.mes_text')` 挂载 `.TH-render` Vue `<Iframe>`。
-   - HTML5 规范中，对包含存活 `<iframe>` 的节点执行 `newParent.appendChild(node)` 会强制触发 iframe 重载。
-   - 因此，`st-stage-host` **绝不包裹或移动 `#chat`**：而是将 `#sheld` 直接设为 `overflow-y: auto` 统一滚动容器，将 `#st-virtual-history` 作为兄弟节点插入在 `#chat` **正前方** (`#sheld.insertBefore(vhRoot, chatEl)`)，并将 `#chat` 设为 `overflow: visible; height: auto; flex: none`，实现历史虚拟轨道与原生交互尾窗的无缝拼接。
-3. **升序 `mesid` 与 TavernHelper 自动 GC 协同**
-   - `TavernHelper` 的 `calcToRender` 读取 `Number($('#chat > .mes').first().attr('mesid'))` 作为最小存活楼层阈值来自动销毁被裁剪楼层的历史 Vue Iframe 实例。
-   - `tail-window.js` 在执行 `hydrateFloor(mesId)` 时，通过 `withSortedFirstInsertion` 拦截首次 `appendChild`，使被唤醒的历史 `.mes` 节点在**第一次进入 DOM 时**就直接落在正确的升序兄弟位置（且在 `addOneMessage` 触发 `CHARACTER_MESSAGE_RENDERED` 之前完成就位），既不移动任何已有存活 `.mes` 节点，也让 `TavernHelper` 的渲染与自动 GC 完美闭环。
+- 酒馆扩展设置保存启用状态、布局、主题兼容、顶栏及快捷按钮显示。兼容旧键 `st-stage-host`。
+- 当前浏览器按账号随机标识在 `localStorage` 隔离芯片选择、性能档位与细调参数。旧账号级性能字段保留但不作为新设备的手动档位。自动模式会在启动时重新判断，禁用存储时不依赖旧设备结果。
+- `src/stage/settings-panel.js` 管理扩展抽屉与统一对话框。性能设置、前端体检、TW 互联共用一个弹窗。体检浮条允许临时回到角色卡，完成后由用户主动返回。关闭对话框时解绑本次视图、取消配对请求和未完成的采样。已配对会话可继续发送数字，需在互联页主动断开。
 
-## 2. 三层舞台视口拓扑 (Three-Layer Stage Topology)
+## 楼层生命周期
 
-```
-document.body.st-stage-mode[data-stage-layout="standard|theater|gal"]
- ├── Layer 0: <canvas id="st-stage-canvas">        (100vw × 100vh, z-index: 0, DPR 缩放, 默认静态 0% GPU 空闲功耗)
- ├── Layer 1: <div id="sheld">                     (统一滚动容器 overflow-y: auto, z-index: 10)
- │    ├── <div id="st-virtual-history">            (0 .. cutoffIndex - 1 变高虚拟滚动轨道, Fenwick Tree + ResizeObserver)
- │    │    ├── .st-vh-spacer-top
- │    │    ├── .st-vh-pool                         (仅挂载可视区 + overscan=4 共 ~10-16 张无脚本卡片)
- │    │    └── .st-vh-spacer-bottom
- │    ├── <div id="chat">                          (原地保留! 仅含最新 K=2 活跃楼层 + 按需唤醒的 pinned 楼层)
- │    │    └── <div class="mes" mesid="...">       (完整运行 TavernHelper / ST-UniPhone / TW 交互沙箱)
- │    ├── <div id="st-fast-stream">                (SSE 流式期间 60fps rAF 合并纯文本层, contain: content)
- │    └── <div id="form_sheld">                    (position: sticky; bottom: 0 底部停靠输入栏)
- └── Layer 2: 悬浮交互与原生抽屉层
-      ├── <div id="st-drawer-backdrop">            (点击/Esc 关闭遮罩, z-index: 3040)
-      ├── <div id="top-settings-holder">           (原地 GPU transform 滑出式原生配置抽屉, z-index: 3050)
-      └── <aside id="st-stage-hud">                (实时遥测胶囊 + 布局切换 + K 值调节 + Alt+S 原版切换, z-index: 3150)
-```
+`src/hijack/tail-window.js` 在原生 `#chat` 内复用消息节点。启用时对可安全替换的 `power_user.chat_truncation` 临时提供运行预算，保留用户写入和序列化的原生值。关闭时只还原仍由 OCE 管理的属性。若已有扩展设置了访问器或属性不可配置，跳过接管。
 
-## 3. 模块职责清单
+`src/stage/virtual-history.js` 用高度索引把滚动位置换算为楼层范围。渲染使用酒馆自身的消息结构，缺失区段用占位元素补高。新挂载的页面通过 `TH_REQUEST_RENDER_MESSAGE` 和可用的 `MORE_MESSAGES_LOADED` 通知酒馆助手及其他扩展。快速滚动时会推迟补渲染，触发前再核对楼层是否还在页面内。
 
-| 文件路径 | 核心职责 |
+| 状态 | 行为 |
 | --- | --- |
-| `manifest.json` | ST 扩展清单 (`loading_order: 1`, `index.js`, `style.css`) |
-| `src/core/event-bus.js` | `StageEventBus` 同步事件总线 + `StreamTagExtractor` 流式增量 `<tag>` / `[stage:...]` 解析器 |
-| `src/core/st-bridge.js` | 跨全局/用户路径动态解析 `script.js` 与 `scripts/power-user.js`，支持 `createBridge(injectedDeps)` 依赖注入测试 |
-| `src/hijack/stream-interceptor.js` | `StreamingProcessor.prototype.onProgressStreaming` 零重排拦截、rAF 帧合并、`#st-fast-stream` 驱动与无损 `uninstall()` |
-| `src/hijack/tail-window.js` | `#chat` 原地尾窗裁剪 (`K = 1..6`)、`power_user.chat_truncation` 内存级覆写与 `toJSON` 防脏写保护、`hydrateFloor` / `dehydrateFloor` |
-| `src/stage/virtual-history.js` | `FenwickHeightIndex` $O(\log N)$ 变高虚拟列表、`ResizeObserver` 锚点补偿、重型 HTML/Script/Iframe 剥离与唤醒徽章 |
-| `src/stage/canvas-stage.js` | Layer-0 全屏 DPR `<canvas>` 舞台、命名图层合成、静态 0% GPU 模式与 60fps 氛围粒子切换、流标签灯光联动 |
-| `src/stage/hud-layer.js` | Layer-2 性能遥测 HUD (`DOM .mes`, `Virtual Pool`, `Skipped Reflows`, `FPS`)、三态布局切换与 `Alt+S` 快捷键 |
-| `src/stage/native-drawer.js` | `#top-settings-holder` 零重挂载滑出式配置抽屉控制器 |
-| `style.css` | `body.st-stage-mode` 全局去模糊去阴影、统一滚动视口、标准/剧场/GAL 三布局与抽屉样式 |
-| `index.js` | 生命周期编排、浏览器自动挂载保护、`window.STStageHost` 公共 API 导出 |
+| 活动 | 可见区、真实末楼、已保留楼层及编辑保护范围可同时存在。保留楼层时依据消息对象处理移动和删除 |
+| 缓冲 | 通过 CSS 降低离屏绘制，保留页面和输入状态。子页面的 JavaScript 仍可能运行 |
+| 卸载 | 记录高度并移除消息内嵌页面。重新进入时可能重建页面，未保存的页面私有状态无法自动找回 |
+
+目标楼层数限制在 1 到 20 之间。实际节点数还包括缓冲、编辑及额外保留项。关闭扩展时恢复原生加载范围，只补缺失消息并保留单个「显示更多」入口。若草稿落在原生范围之外，先回到草稿并保留加速模式，避免丢稿和同步挂载大量历史消息。
+
+## 流式交接
+
+`src/hijack/stream-interceptor.js` 接入当前 `StreamingProcessor` 的 `onProgressStreaming`。普通文本中间块可经动画帧合并为预览，原生进度函数负责完成格式化和消息字段写回。续写、代写、多候选、推理、工具调用和图片等走原生进度。主动停止或中途关闭时，只有原聊天及目标消息对象仍匹配才交回未完成文字。卸载时保留后接入的扩展处理函数。
+
+## 前端体检
+
+`src/telemetry/lifecycle-panel.js` 负责展示、取消、楼层保留和手动上报。`src/telemetry/lifecycle.js` 仅观察已挂载楼层的内嵌页面。每次最多 32 个页面，每页最多 65,536 个字符。普通采样 3 秒，交互采样 5 秒。页面切换、扫描取消、释放视图或采样到期都会尝试恢复仍由本次扫描持有的处理函数。
+
+- `declared` 记录内联代码中可识别的间隔调用、递归动画与延时、最短字面量周期和清理调用。`declared-short` 只说明看到了短周期声明。轻量词法识别有边界，不能覆盖所有别名、复杂表达式、压缩代码或外部脚本。
+- `intervals`、`rafLoops`、`timeouts` 和 `minPeriodMs` 记录采样窗口内可观察的新登记及最短请求间隔。既有任务可能不经过新登记。`calls` 只计浏览器能归属到该页面的长帧回调，`maxTaskMs` 还可以来自页面自身的长任务记录。无可用耗时时展示空值。
+- 短周期阈值为 ≤100 ms，长任务阈值为 ≥50 ms。未见清理、缓冲区活动和多组循环均为排查提示。结果不构成泄漏诊断。扫描不抓取脚本外链，不执行扫描到的代码。
+- `src/telemetry/telemetry-agent.js` 仅统计当前聊天直接子消息和聊天内嵌页面。移除页面后解除监听，重新加载后重新绑定。帧率达到观测窗口后才显示，标签页可见性切换会重置读数。
+
+## 互联与证据
+
+管理面板默认要求 TW 电脑诊断台的 `statsOnly` 握手。同机地址可留空，跨设备显式填写可信局域网地址。默认 18920 为接收端口，控制页使用另一个本机端口。仅性能数字自动同步，`perfMetrics.lifecycle` 必须手动发送。接收端重新筛选数字与固定枚举，拒绝截图和调试指令。统计模式不把配对码写进快照。
+
+旧版日志接收器及可选酒馆后端独立启用。日志、截图和开关对比可能包含私人信息，不能当成普通统计分发。后端日志同步与同网调试监听有各自的开关。电脑诊断台与旧版接收器同时使用相同端口会冲突。
+
+运行 `npm test` 可以验证自动化契约。验证酒馆时还应实际测试长聊天反复切换、跨页草稿、移动和删除、停止生成后保存重载、同楼层页面保留、取消采样和双端数据一致性。浏览器小窗口、局域网设备、安卓发热与真实模型为不同验证范围。

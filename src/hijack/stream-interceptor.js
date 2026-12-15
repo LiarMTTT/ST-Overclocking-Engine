@@ -4,12 +4,12 @@
  *
  * Captures `StreamingProcessor.prototype` on the first `STREAM_TOKEN_RECEIVED` event
  * and intercepts `onProgressStreaming(messageId, text, isFinal)`:
- * - Intermediate chunks (`!isFinal`) bypass `messageFormatting()`, `.mes_text.innerHTML`,
- *   and `scrollChatToBottom()`, updating `chat[messageId]` memory state directly and
- *   coalescing visual text updates into a single 60fps `requestAnimationFrame` on `#st-fast-stream`.
+ * - Plain intermediate chunks bypass the expensive native formatter and coalesce
+ *   visual updates on `#st-fast-stream`. Native chat fields stay untouched until
+ *   finalization; special generation modes always use native progress handling.
  * - Final chunk (`isFinal === true`) hides `#st-fast-stream` and delegates ONCE to native
  *   `origOnProgressStreaming(messageId, text, true)` right before `MESSAGE_RECEIVED` and
- *   `CHARACTER_MESSAGE_RENDERED` fire, preserving 100% TavernHelper / regex / markdown compatibility.
+ *   `CHARACTER_MESSAGE_RENDERED` fire so native formatters still receive the completed message.
  */
 
 import { StreamTagExtractor } from '../core/event-bus.js';
@@ -18,8 +18,8 @@ import { getDirectMesChildren } from './tail-window.js';
 const PATCH_SYMBOL = Symbol.for('st.stageHost.streamingPatched');
 
 /**
- * Updates SillyTavern's in-memory `chat[messageId]` entry during fast-stream bypass
- * so swipes, continues, timestamps, and third-party memory readers stay 100% consistent.
+ * Legacy explicit memory synchronization helper. The interceptor does not call this:
+ * native progress owns cleanup, timestamps, reasoning, and swipe metadata.
  *
  * @param {any[]} chat
  * @param {number|string} messageId
@@ -102,8 +102,34 @@ export function patchStreamingPrototype(proto, controller = {}) {
   let lastFlushTs = 0;
   let pendingFrame = null;
   let activeStreamingMessageId = null;
-  let lastProcessorInstance = null;
+  let activeProcessorInstance = null;
+  let activeChat = null;
+  let activeMessage = null;
+  let activeText = '';
   let installed = true;
+
+  function currentChat() {
+    return typeof controller.getChat === 'function' ? controller.getChat() : null;
+  }
+
+  function canCoalesce(processor, messageId, text, chat) {
+    // Generate(undefined) is a normal reply in all three supported ST versions.
+    if (processor?.type !== undefined && processor?.type !== 'normal') return false;
+    const idx = Number(messageId);
+    if (!Number.isInteger(idx) || idx < 0 || !Array.isArray(chat) || !chat[idx]) return false;
+    if (processor?.messageId !== undefined && Number(processor.messageId) !== idx) return false;
+    if (typeof text !== 'string') return false;
+    if (Array.isArray(processor?.swipes) && processor.swipes.length) return false;
+    if (Array.isArray(processor?.toolCalls) && processor.toolCalls.length) return false;
+    if (Array.isArray(processor?.images) && processor.images.length) return false;
+    if (processor?.reasoningSignature || /<think(?:ing)?(?:\s|>)/i.test(text)) return false;
+    const reasoning = processor?.reasoningHandler;
+    // ST can set type="model" before it receives any reasoning. The state
+    // and the accumulated content tell us whether native reasoning is active.
+    if (reasoning && (reasoning.reasoning || (reasoning.state && reasoning.state !== 'none'))) return false;
+    if (processor?.promptReasoning?.prefixReasoning || processor?.promptReasoning?.prefixIncomplete) return false;
+    return true;
+  }
 
   function getMinStreamIntervalMs() {
     const hz = typeof controller.getStreamHz === 'function' ? Number(controller.getStreamHz()) : 60;
@@ -158,40 +184,70 @@ export function patchStreamingPrototype(proto, controller = {}) {
     }
     controller.fastStreamView?.hide?.(messageId);
     activeStreamingMessageId = null;
+    activeProcessorInstance = null;
+    activeChat = null;
+    activeMessage = null;
+    activeText = '';
   }
 
-  proto.onProgressStreaming = async function stStageOnProgressStreaming(messageId, text, isFinal, ...rest) {
-    lastProcessorInstance = this;
+  async function finishActiveStream() {
+    if (activeStreamingMessageId === null) return false;
+    const messageId = activeStreamingMessageId;
+    const processor = activeProcessorInstance;
+    const chat = activeChat;
+    const text = activeText;
+    const stillCurrent = chat === currentChat() && Array.isArray(chat) && chat[Number(messageId)] === activeMessage;
+    clearActiveStreamUi(messageId);
+    tagExtractor.reset(null);
+    if (!stillCurrent || !processor) return false;
+    // A stopped stream has no native onFinishStreaming call. Use intermediate
+    // cleanup so an unfinished sentence already shown in the overlay survives.
+    await origOnProgressStreaming.call(processor, messageId, text, false);
+    return true;
+  }
+
+  const wrappedProgress = async function stStageOnProgressStreaming(messageId, text, isFinal, ...rest) {
+    // An extension installed later may keep a reference to this method.
+    if (!installed) return origOnProgressStreaming.call(this, messageId, text, isFinal, ...rest);
     const stageActive = typeof controller.isEnabled === 'function' ? Boolean(controller.isEnabled()) : true;
 
     if (!stageActive) {
       if (activeStreamingMessageId !== null) {
-        clearActiveStreamUi(messageId);
+        await finishActiveStream();
       }
       return origOnProgressStreaming.call(this, messageId, text, isFinal, ...rest);
     }
 
+    const chat = currentChat();
+    if (!isFinal && !canCoalesce(this, messageId, text, chat)) {
+      if (activeStreamingMessageId !== null) clearActiveStreamUi();
+      tagExtractor.reset(null);
+      return origOnProgressStreaming.call(this, messageId, text, isFinal, ...rest);
+    }
+
     if (!isFinal) {
-      const safeText = typeof text === 'string' ? text : String(text ?? '');
-      const chat = typeof controller.getChat === 'function' ? controller.getChat() : null;
-      const msg = syncChatMessageMemory(chat, messageId, safeText, this);
+      if (activeStreamingMessageId !== null &&
+          (activeStreamingMessageId !== messageId || activeProcessorInstance !== this || activeChat !== chat)) {
+        await finishActiveStream();
+      }
 
       telemetry.totalChunks += 1;
       telemetry.skippedReflows += 1;
 
       if (activeStreamingMessageId !== messageId) {
-        if (activeStreamingMessageId !== null) {
-          controller.onDeferredMesState?.(activeStreamingMessageId, false);
-        }
         activeStreamingMessageId = messageId;
+        activeProcessorInstance = this;
+        activeChat = chat;
+        activeMessage = chat[Number(messageId)];
         tagExtractor.reset(messageId);
         controller.onDeferredMesState?.(messageId, true);
       }
+      activeText = text;
 
       pendingFrame = {
         messageId,
-        text: safeText,
-        speakerName: msg?.name || '',
+        text,
+        speakerName: chat[Number(messageId)]?.name || '',
       };
 
       if (rafId !== null || throttleTimerId !== null) {
@@ -224,13 +280,14 @@ export function patchStreamingPrototype(proto, controller = {}) {
     }
     tagExtractor.reset(null);
 
-    clearActiveStreamUi(messageId);
+    clearActiveStreamUi();
     telemetry.finalRenders += 1;
     controller.stageBus?.emit?.('stream:final', { messageId, text: finalText });
 
     return origOnProgressStreaming.call(this, messageId, text, isFinal, ...rest);
   };
 
+  proto.onProgressStreaming = wrappedProgress;
   const handle = {
     originalMethod: origOnProgressStreaming,
     telemetry,
@@ -246,27 +303,23 @@ export function patchStreamingPrototype(proto, controller = {}) {
       }
       flushPendingFrame();
     },
-    abortActiveStreamFallback: async () => {
-      if (activeStreamingMessageId === null) return false;
-      const msgId = activeStreamingMessageId;
-      const chat = typeof controller.getChat === 'function' ? controller.getChat() : null;
-      const msg = Array.isArray(chat) ? chat[Number(msgId)] : null;
-      clearActiveStreamUi(msgId);
+    abortActiveStreamFallback: finishActiveStream,
+    finishActiveStream,
+    clearActiveStream: () => {
+      clearActiveStreamUi();
       tagExtractor.reset(null);
-      if (msg && lastProcessorInstance) {
-        await origOnProgressStreaming.call(lastProcessorInstance, msgId, msg.mes ?? '', true);
-        return true;
-      }
-      return false;
     },
     uninstall() {
       if (!installed) return;
+      // Do the native handoff before removing the view and prototype. Callers
+      // needing a guaranteed completion should await finishActiveStream first.
+      void finishActiveStream().catch(() => {});
       clearActiveStreamUi();
       tagExtractor.reset(null);
-      if (proto.onProgressStreaming !== origOnProgressStreaming) {
+      if (proto.onProgressStreaming === wrappedProgress) {
         proto.onProgressStreaming = origOnProgressStreaming;
       }
-      delete proto[PATCH_SYMBOL];
+      if (proto[PATCH_SYMBOL] === handle) delete proto[PATCH_SYMBOL];
       installed = false;
     },
   };
@@ -538,9 +591,10 @@ export function createStreamInterceptor({
         }
       };
 
-      const onGenEndedOrStopped = () => {
-        patchHandle?.abortActiveStreamFallback?.();
-      };
+      const onGenEndedOrStopped = () => patchHandle?.finishActiveStream?.();
+      // If the event precedes the chat swap, preserve the seen text. If the
+      // swap already happened, finishActiveStream only clears the old overlay.
+      const onChatChanged = () => patchHandle?.finishActiveStream?.();
 
       const subscribe = (eventName, fn) => {
         if (!eventName) return;
@@ -559,6 +613,7 @@ export function createStreamInterceptor({
       subscribe(evTypes.STREAM_TOKEN_RECEIVED, onStreamToken);
       subscribe(evTypes.GENERATION_STOPPED, onGenEndedOrStopped);
       subscribe(evTypes.GENERATION_ENDED, onGenEndedOrStopped);
+      subscribe(evTypes.CHAT_CHANGED, onChatChanged);
     }
   }
 
@@ -592,6 +647,7 @@ export function createStreamInterceptor({
     tryCapturePrototype,
     isPatched: () => Boolean(patchHandle?.isPatched()),
     flushNow: () => patchHandle?.flushNow?.(),
+    finishActiveStream: () => patchHandle?.finishActiveStream?.() ?? Promise.resolve(false),
     setStreamHz: (nextHz) => {
       streamHz = Math.min(60, Math.max(10, Math.round(Number(nextHz) || 60)));
       return streamHz;

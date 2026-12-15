@@ -1,10 +1,7 @@
 /**
  * @file src/stage/hud-layer.js
- * ST-Overclocking Engine v0.5.0 — Non-Intrusive Quick Overclock Switch Capsule (`#st-stage-hud`):
- * - Positioned BELOW SillyTavern's native `#top-settings-holder` (`top: calc(var(--topBarBlockSize, 48px) + 6px)`),
- *   with `z-index: 9500`, so it is NEVER covered by the top bar and NEVER blocks the 9 core ST tabs.
- * - Defaults to ultra-compact mini-pill mode (`[⚡ 超频 ON] [⚙] [▸]`) so chat bubbles keep 100% full screen ratio.
- * - Can also be completely hidden from Settings if the user prefers toggling strictly inside `📦 扩展`.
+ * ST-Overclocking Engine — collapsible controls below the native toolbar.
+ * Users can hide the capsule and reach settings through the extension drawer.
  */
 
 export const LAYOUT_MODES = Object.freeze([
@@ -90,9 +87,9 @@ export function createHudLayer({
 
     telemetryEls = {
       bar: telemetryBar,
-      domMes: makeMetric('视口挂载', '0/0'),
-      frozenMes: makeMetric('冻结缓冲', '0'),
-      skippedReflows: makeMetric('省重排', '0'),
+      domMes: makeMetric('已加载', '0/0'),
+      frozenMes: makeMetric('缓冲', '0'),
+      skippedReflows: makeMetric('延后渲染', '0'),
     };
 
     // 2. Expandable Advanced Controls Group
@@ -101,7 +98,7 @@ export function createHudLayer({
 
     layoutSelectEl = doc.createElement('select');
     layoutSelectEl.className = 'st-hud-select';
-    layoutSelectEl.title = '切换界面布局（默认 100% 保持原版酒馆 UI）';
+    layoutSelectEl.title = '切换酒馆布局';
     for (const mode of LAYOUT_MODES) {
       const opt = doc.createElement('option');
       opt.value = mode.id;
@@ -120,7 +117,7 @@ export function createHudLayer({
     galBacklogBtnEl = doc.createElement('button');
     galBacklogBtnEl.type = 'button';
     galBacklogBtnEl.className = 'st-hud-btn st-hud-btn-backlog';
-    galBacklogBtnEl.textContent = '📜 历史回看';
+    galBacklogBtnEl.textContent = '历史回看';
     galBacklogBtnEl.hidden = true;
     galBacklogBtnEl.addEventListener('click', () => {
       setGalBacklogOpen(!galBacklogOpen);
@@ -144,7 +141,7 @@ export function createHudLayer({
     perfBtnEl.type = 'button';
     perfBtnEl.className = 'st-hud-btn st-hud-btn-perf';
     perfBtnEl.title = '打开芯片自动定档与帧率/窗口细调面板';
-    perfBtnEl.textContent = '⚡ 性能挡位';
+    perfBtnEl.textContent = '性能设置';
     perfBtnEl.addEventListener('click', () => {
       onOpenPerfSettings?.();
       syncUi();
@@ -154,7 +151,7 @@ export function createHudLayer({
     themeBtnEl.type = 'button';
     themeBtnEl.className = 'st-hud-btn st-hud-btn-theme';
     themeBtnEl.title = '酒馆主题与背景美化兼容';
-    themeBtnEl.textContent = '🎨 原生美化';
+    themeBtnEl.textContent = '原生主题';
     themeBtnEl.addEventListener('click', () => {
       onToggleThemeCompat?.();
       syncUi();
@@ -173,8 +170,8 @@ export function createHudLayer({
     diagBtnEl = doc.createElement('button');
     diagBtnEl.type = 'button';
     diagBtnEl.className = 'st-hud-btn st-hud-btn-diag';
-    diagBtnEl.textContent = '📡 日志';
-    diagBtnEl.title = '开启同 Wi-Fi 局域网实时排障台 / 导出脱敏诊断包';
+    diagBtnEl.textContent = 'TW 互联';
+    diagBtnEl.title = '配对电脑或导出本机诊断包';
     diagBtnEl.addEventListener('click', () => {
       onOpenDiagnostics?.();
     });
@@ -182,7 +179,7 @@ export function createHudLayer({
     drawerBtnEl = doc.createElement('button');
     drawerBtnEl.type = 'button';
     drawerBtnEl.className = 'st-hud-btn st-hud-btn-drawer';
-    drawerBtnEl.textContent = '⚙️ 抽屉';
+    drawerBtnEl.textContent = '工具抽屉';
     drawerBtnEl.hidden = true;
     drawerBtnEl.addEventListener('click', () => {
       onToggleDrawer?.();
@@ -212,7 +209,8 @@ export function createHudLayer({
     quickGearBtnEl.type = 'button';
     quickGearBtnEl.className = 'st-hud-btn st-hud-btn-icon st-hud-btn-gear';
     quickGearBtnEl.title = '打开酒馆超频引擎设置面板';
-    quickGearBtnEl.textContent = '⚙';
+    quickGearBtnEl.setAttribute('aria-label', '打开超频设置');
+    quickGearBtnEl.innerHTML = '<i class="fa-solid fa-sliders" aria-hidden="true"></i>';
     quickGearBtnEl.addEventListener('click', () => {
       onOpenPerfSettings?.();
     });
@@ -221,7 +219,7 @@ export function createHudLayer({
     collapseBtnEl.type = 'button';
     collapseBtnEl.className = 'st-hud-btn st-hud-btn-icon';
     collapseBtnEl.title = '展开/收起实时监控详情';
-    collapseBtnEl.textContent = '▸';
+    collapseBtnEl.setAttribute('aria-label', '监控详情');
     collapseBtnEl.addEventListener('click', () => {
       collapsed = !collapsed;
       syncUi();
@@ -249,7 +247,7 @@ export function createHudLayer({
     }
     if (galBacklogBtnEl) {
       galBacklogBtnEl.classList.toggle('is-active', galBacklogOpen);
-      galBacklogBtnEl.textContent = galBacklogOpen ? '📜 收起回看' : '📜 历史回看';
+      galBacklogBtnEl.textContent = galBacklogOpen ? '收起回看' : '历史回看';
     }
   }
 
@@ -342,18 +340,18 @@ export function createHudLayer({
 
     if (perfBtnEl) {
       const badge = typeof getPerfBadgeLabel === 'function' ? getPerfBadgeLabel() : '';
-      perfBtnEl.textContent = badge || '⚡ 性能挡位';
+      perfBtnEl.textContent = badge?.replace(/^\S+\s/, '') || '性能设置';
     }
 
     if (themeBtnEl) {
       const themeOn = Boolean(isThemeCompat?.());
       themeBtnEl.classList.toggle('is-active', themeOn);
-      themeBtnEl.textContent = themeOn ? '🎨 原生美化' : '🎨 舞台深色';
+      themeBtnEl.textContent = themeOn ? '原生主题' : '舞台深色';
     }
 
     if (ambientBtnEl) {
       ambientBtnEl.hidden = layout === 'native';
-      ambientBtnEl.textContent = ambient ? '✨ 动态画布' : '🌙 静态画布';
+      ambientBtnEl.textContent = ambient ? '动态画布' : '静态画布';
       ambientBtnEl.classList.toggle('is-active', ambient);
     }
 
@@ -365,16 +363,15 @@ export function createHudLayer({
 
     if (collapseBtnEl) {
       collapseBtnEl.hidden = !active;
-      collapseBtnEl.textContent = collapsed ? '▸' : '▾';
+      collapseBtnEl.setAttribute('aria-expanded', String(!collapsed));
+      collapseBtnEl.innerHTML = '<i class="fa-solid fa-chevron-' + (collapsed ? 'down' : 'up') + '" aria-hidden="true"></i>';
     }
 
     if (toggleModeBtnEl) {
       toggleModeBtnEl.classList.toggle('is-active', active);
-      if (collapsed) {
-        toggleModeBtnEl.textContent = active ? '⚡ 超频 ON' : '⚪ 原版酒馆';
-      } else {
-        toggleModeBtnEl.textContent = active ? '🟢 超频运行中 (点此切回原版)' : '⚪ 已关 · 点此启动超频';
-      }
+      toggleModeBtnEl.setAttribute('aria-pressed', String(active));
+      toggleModeBtnEl.setAttribute('aria-label', active ? '关闭超频' : '开启超频');
+      toggleModeBtnEl.textContent = active ? 'OCE 开启' : 'OCE 关闭';
     }
 
     syncTelemetryOnly();

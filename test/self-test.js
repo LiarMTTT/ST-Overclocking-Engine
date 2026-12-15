@@ -435,6 +435,7 @@ function createMockStHarness(initialFloorCount = 2000) {
   class UpstreamStreamingProcessor {
     constructor(messageId) {
       this.messageId = messageId;
+      this.type = 'normal';
       this.timeStarted = new Date('2026-12-13T04:00:00.000Z');
     }
 
@@ -485,7 +486,7 @@ function createMockStHarness(initialFloorCount = 2000) {
 }
 
 async function runAllTests() {
-  console.log('▶ [1/6] Testing ST Bridge dynamic URL resolution & live getters...');
+  console.log('▶ [1/10] Testing ST Bridge dynamic URL resolution & live getters...');
   {
     const fakeModUrl = 'http://127.0.0.1:8000/scripts/extensions/third-party/st-stage-host/src/core/st-bridge.js';
     const scriptUrls = buildScriptJsCandidates(fakeModUrl, { baseURI: 'http://127.0.0.1:8000/' });
@@ -507,7 +508,7 @@ async function runAllTests() {
     assert.equal(bridge.getStreamingProcessor(), liveProc, 'Bridge reads live reassigned streamingProcessor');
   }
 
-  console.log('▶ [2/6] Testing FenwickHeightIndex O(log N) prefix sums & binary search across 2,500 floors...');
+  console.log('▶ [2/10] Testing FenwickHeightIndex O(log N) prefix sums & binary search across 2,500 floors...');
   {
     const bit = new FenwickHeightIndex(2500, 100);
     assert.equal(bit.getTotalHeight(), 250000);
@@ -528,7 +529,7 @@ async function runAllTests() {
     assert.equal(bit.findStartIndex(550), 2);
   }
 
-  console.log('▶ [3/6] Testing Heavy Sandbox / Iframe / Script Stripper...');
+  console.log('▶ [3/10] Testing Heavy Sandbox / Iframe / Script Stripper...');
   {
     const raw = [
       '夜雾笼罩着外场村。',
@@ -554,7 +555,7 @@ async function runAllTests() {
     assert.ok(!post.safeHtml.includes('<style>'));
   }
 
-  console.log('▶ [4/6] Testing Full StageHost Integration: 2,000-Floor Pruning, Zero Iframe Reloads & Floor Hydration...');
+  console.log('▶ [4/10] Testing Full StageHost Integration: 2,000-Floor Pruning, Retained Iframes & Floor Hydration...');
   const harness = createMockStHarness(2000);
   const tailFloor1998 = harness.chatEl.querySelector('.mes[mesid="1998"]');
   const tailFloor1999 = harness.chatEl.querySelector('.mes[mesid="1999"]');
@@ -619,7 +620,7 @@ async function runAllTests() {
     .map((c) => Number(c.getAttribute('mesid')));
   assert.deepEqual(mountedIdsAfterDehydrate, [1998, 1999], 'Dehydrating #42 cleanly restores [1998, 1999]');
 
-  console.log('▶ [5/6] Testing Zero-Reflow SSE Stream Interceptor, RAF Coalescing & Live Stage Tag Reactivity...');
+  console.log('▶ [5/10] Testing Deferred SSE Stream Interceptor, RAF Coalescing & Live Stage Tag Reactivity...');
   {
     harness.resetFormattingCalls();
 
@@ -671,9 +672,9 @@ async function runAllTests() {
       '<span class="initial-placeholder">...</span>',
       '.mes_text.innerHTML untouched during intermediate SSE chunks!',
     );
-    assert.equal(harness.chat[newMesId].mes, chunks[4], 'chat[messageId].mes kept 100% up-to-date in memory');
-    assert.equal(harness.chat[newMesId].swipes[0], chunks[4], 'chat[messageId].swipes[swipe_id] kept 100% synced');
-    assert.ok(harness.chat[newMesId].gen_started && harness.chat[newMesId].gen_finished, 'Timestamps synced');
+    assert.equal(harness.chat[newMesId].mes, '...', 'The preview cannot overwrite ST message state');
+    assert.equal(harness.chat[newMesId].swipes[0], '...', 'Native swipe stays intact until ST finalizes');
+    assert.equal(harness.chat[newMesId].gen_finished, undefined, 'No fabricated finish time');
 
     const midStats = host.getTelemetry();
     assert.equal(midStats.totalChunks, 5);
@@ -692,6 +693,7 @@ async function runAllTests() {
     const finalFullText = `${chunks[4]}\n「欢迎来到外场村。」`;
     await proc.onProgressStreaming(newMesId, finalFullText, true);
 
+    assert.equal(harness.chat[newMesId].mes, finalFullText, 'Original processor commits the final message');
     assert.equal(fastStreamEl.hidden, true, '#st-fast-stream hidden immediately on isFinal === true');
     assert.equal(harness.getFormattingCalls(), 1, 'messageFormatting() called EXACTLY ONCE on isFinal === true!');
     assert.ok(
@@ -700,7 +702,7 @@ async function runAllTests() {
     );
   }
 
-  console.log('▶ [6/6] Testing HUD Modes, Native Drawer, Alt+S Mode Switch & Clean Prototype Restoration...');
+  console.log('▶ [6/10] Testing HUD Modes, Native Drawer, Alt+S Mode Switch & Clean Prototype Restoration...');
   {
     host.setLayoutMode('gal');
     assert.equal(harness.doc.body.getAttribute('data-stage-layout'), 'gal');
@@ -743,7 +745,9 @@ async function runAllTests() {
       },
     };
     const originalRef = MockProto.onProgressStreaming;
+    const mockChat = [{ mes: '...' }];
     const handle = patchStreamingPrototype(MockProto, {
+      getChat: () => mockChat,
       isEnabled: () => true,
       requestFrame: () => 1,
       cancelFrame: () => {},
@@ -757,7 +761,7 @@ async function runAllTests() {
     assert.equal(MockProto.onProgressStreaming, originalRef);
   }
 
-  console.log('▶ [7/8] Testing ST v1.18+ Duplicate #sheld Theme-Preview Isolation & DocumentFragment Hydration...');
+  console.log('▶ [7/10] Testing ST v1.18+ Duplicate #sheld Theme-Preview Isolation & DocumentFragment Hydration...');
   {
     const h118 = createMockStHarness(300);
     // Inject ST v1.18+ miniature Theme Preview `<div id="sheld"><div id="chat">` inside `#top-settings-holder` (BEFORE `body > #sheld`!)
@@ -813,7 +817,7 @@ async function runAllTests() {
     host118.destroy();
   }
 
-  console.log('▶ [8/8] Testing PC & Mobile Chip Auto-Profiler, 5 Budget Tiers, Custom Tuning & Theme Compatibility...');
+  console.log('▶ [8/10] Testing PC & Mobile Chip Auto-Profiler, 5 Budget Tiers, Custom Tuning & Theme Compatibility...');
   {
     // Verify deterministic chip classification across Desktop RTX, Mobile Snapdragon/Dimensity/iOS, Intel UHD & Software VM
     const rtx = classifyHardware({
@@ -938,9 +942,9 @@ async function runAllTests() {
     hostPerf.destroy();
   }
 
-  console.log('▶ [9/10] Testing SillyDroid Android Host Bridge (WebView + GeckoView), Thermal/Power-Save Step-Down, Glass Theme Auto-Link & v0.5.0 Global Alias...');
+  console.log('▶ [9/10] Testing SillyDroid Android Host Bridge (WebView + GeckoView), Thermal/Power-Save Step-Down, Glass Theme Auto-Link & v0.6.0 Global Alias...');
   {
-    assert.equal(EXTENSION_VERSION, '0.5.0');
+    assert.equal(EXTENSION_VERSION, '0.6.0');
 
     const hDroid = createMockStHarness(60);
     hDroid.doc.documentElement.setAttribute('data-sillydroid-theme', 'glass');
@@ -1036,18 +1040,23 @@ async function runAllTests() {
     assert.equal(hDroid.win.STStageHost, undefined);
   }
 
-  console.log('▶ [10/10] Testing v0.5.0 Bidirectional Viewport Window (Dynamic Mount / Freeze / Unload), Exact 1:1 Spacer Height Conservation & HUD Pill Toggle...');
+  console.log('▶ [10/10] Testing v0.6.0 Bidirectional Viewport Window (Dynamic Mount / Freeze / Unload), Exact 1:1 Spacer Height Conservation & HUD Pill Toggle...');
   {
     const hScroll = createMockStHarness(300);
     hScroll.chatEl.clientHeight = 600;
     hScroll.chatEl.scrollHeight = 300 * 140;
 
-    // Attach an iframe inside floor #299 to verify clean `about:blank` teardown on scroll-away unload
+    // Keep the real tail alive for native delete/swipe. An ordinary neighbor should still unload.
     const tail299 = hScroll.chatEl.querySelector('.mes[mesid="299"]');
     const tailIframe = hScroll.doc.createElement('iframe');
     tailIframe.setAttribute('src', 'blob:https://st/wave-299');
     tail299.appendChild(tailIframe);
+    const oldIframe = hScroll.doc.createElement('iframe');
+    oldIframe.setAttribute('src', 'blob:https://st/wave-298');
+    hScroll.chatEl.querySelector('.mes[mesid="298"]').appendChild(oldIframe);
 
+    let swipeRefreshes = 0;
+    hScroll.deps.refreshSwipeButtons = () => { swipeRefreshes++; };
     const hostScroll = createStageHost({
       injectedDeps: hScroll.deps,
       initialTailSize: 5,
@@ -1061,14 +1070,19 @@ async function runAllTests() {
       .map((c) => Number(c.getAttribute('mesid')));
     assert.deepEqual(mountedIds, [295, 296, 297, 298, 299]);
 
-    // Scroll UP to middle of chat (around floor #120) -> mounts real `.mes` around #120, tags outer floors `.st-oce-frozen`, and UNLOADS #295..#299!
-    hostScroll.scrollToFloor(120);
+    const beforeJump = swipeRefreshes;
+    assert.equal(hostScroll.scrollToFloor(120), true);
+    assert.equal(swipeRefreshes, beforeJump, 'No native contiguous indexing across a gap');
     mountedIds = hScroll.chatEl.children
       .filter((c) => c.classList.contains('mes'))
       .map((c) => Number(c.getAttribute('mesid')));
     assert.ok(mountedIds.includes(120), 'Target floor #120 dynamically mounted as genuine native .mes');
-    assert.ok(!mountedIds.includes(299), 'Off-screen bottom floor #299 unloaded when scrolled up to #120');
-    assert.equal(tailIframe.getAttribute('src'), 'about:blank', 'Unloaded floor iframe browsing context blanked & released');
+    assert.equal(mountedIds.at(-1), 299);
+    assert.equal(hScroll.chatEl.querySelector('.mes[mesid="299"]'), tail299);
+    assert.equal(tailIframe.getAttribute('src'), 'blob:https://st/wave-299');
+    assert.equal(oldIframe.getAttribute('src'), 'about:blank', 'Ordinary offscreen floor still unloaded');
+    assert.equal(tail299.classList.contains('last_mes'), true);
+    assert.equal(hostScroll.virtualHistory.getSpacers().bottom.nextSibling, tail299);
     assert.equal(
       mountedIds.every((v, i, a) => i === 0 || a[i - 1] < v),
       true,
@@ -1096,10 +1110,41 @@ async function runAllTests() {
     assert.ok(hScroll.doc.body.classList.contains('st-hide-hud-pill'));
     assert.equal(hostScroll.hudLayer.getElement().hidden, true);
 
+    const editor = hScroll.doc.createElement('textarea');
+    editor.id = 'curEditTextarea';
+    editor.value = 'draft';
+    const edited = hScroll.chatEl.querySelector('.mes[mesid="120"]');
+    edited.appendChild(editor);
+    hostScroll.scrollToFloor(246);
+    assert.equal(edited.parentNode, hScroll.chatEl);
+    assert.equal(editor.value, 'draft');
+    hostScroll.dehydrateFloor(120);
+    assert.equal(edited.parentNode, hScroll.chatEl, 'Unpin does not destroy an editor');
+    hScroll.power_user.chat_truncation = 37;
+    assert.equal(hostScroll.disableStageMode(), true, 'Keep the stage until the distant draft is resolved');
+    assert.equal(hostScroll.isStageModeEnabled(), true);
+    assert.equal(editor.value, 'draft');
+    assert.ok(hostScroll.tailWindow.getActiveDomMesCount() < 50);
+    editor.remove();
+    assert.equal(JSON.parse(JSON.stringify(hScroll.power_user)).chat_truncation, 37);
+    for (let i = 0; i < 20; i++) {
+      hostScroll.disableStageMode();
+      const items = hScroll.chatEl.children.filter(n => n.classList.contains('mes'));
+      assert.deepEqual(items.map(n => +n.getAttribute('mesid')), Array.from({ length: 37 }, (_, j) => j + 263));
+      assert.equal(items.at(-1), tail299, 'No reparent or reload of native tail');
+      assert.equal(hScroll.chatEl.children.filter(n => n.id === 'show_more_messages').length, 1);
+      assert.equal(hScroll.power_user.chat_truncation, 37);
+      assert.equal(hostScroll.scrollToFloor(12), false);
+      hostScroll.enableStageMode();
+    }
+    assert.equal(hostScroll.scrollToFloor(300), false);
+    assert.equal(hostScroll.scrollToFloor(null), false);
+    assert.equal(hostScroll.scrollToFloor(''), false);
     hostScroll.destroy();
+    assert.equal(hScroll.chatEl.children.filter(n => n.classList.contains('mes')).length, 37);
   }
 
-  console.log('\n✅ ALL ST-OVERCLOCKING ENGINE (酒馆超频引擎) v0.5.0 ARCHITECTURAL SELF-TESTS PASSED (10/10 suites, 0 errors)!');
+  console.log('\n✅ ALL ST-OVERCLOCKING ENGINE (酒馆超频引擎) v0.6.0 ARCHITECTURAL SELF-TESTS PASSED (10/10 suites, 0 errors)!');
 }
 
 runAllTests().catch((err) => {

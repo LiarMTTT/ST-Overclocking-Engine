@@ -1,88 +1,63 @@
-# ST-Overclocking Engine · 酒馆超频引擎 (v0.5.0)
+# ST-Overclocking Engine · 酒馆超频引擎
 
-> **100% 原版酒馆 UI 零侵入 · 零核心补丁 (Zero-Core-Patch)** 的 SillyTavern 高性能视口动态滑窗渲染引擎、PC / 移动端 / **SillyDroid** 芯片自动帧率定档与跨设备局域网日志排障扩展。  
-> **开箱保持 100% 原版酒馆顶栏、满屏气泡占比与输入框毛玻璃质感**，在原生 `#chat` 内按屏幕视口自动执行楼层前端 **动态加载 · 冻结保形 · 等高卸载（双层手指锚点锁防滑条偏移）**，100% 通吃预设、正则、第三方 CSS 主题与 **TavernHelper (`JS-Slash-Runner` v4.13.0+)** / **双马尾** / **浪潮** / **MVU** / **ST-UniPhone** 沙箱生态。
+OCE 是 SillyTavern 的前端扩展。玩家可以减少长聊天同时加载的楼层，在原生消息里滚动、编辑和切换回复。创作者可以检查角色卡内嵌页面的循环、耗时和清理情况，按需把统计发给 TavernWeave（TW）电脑诊断台。
 
----
+本文对应 **0.6.0 源码**。用 `window.STOverclockingEngine.version` 核对当前加载的版本。仓库地址指向远端分支，只有该分支同步更新后才能取得相同功能。
 
-## 已验证运行环境
+## 使用入口
 
-- **SillyTavern 版本**：`v1.14.0` / `v1.18.0` / `v1.19.1`（自动兼容 `third-party` 全局扩展与多用户 `data/<user>/extensions/` 目录）
-- **移动端与安卓一体包**：原生主动适配 **[SillyDroid](https://github.com/jialmaster/SillyDroid)**（同时支持 `Android System WebView` 与内置火狐 `GeckoView` 双内核、50%~100% 界面密度缩放、软键盘动态视口 `100dvh`、同机 Node 温控与内置 `glass` 毛玻璃主题自动联动）、iOS Safari、Android Chrome / Edge / Firefox、Termux
-- **前端沙箱生态**：`TavernHelper` (`JS-Slash-Runner v4.13.0+`)、`ST-Prompt-Template`、`MVU` 状态栏、角色卡内嵌 `<iframe>` / Vue 沙箱、SillyTavern 四层正则与第三方 CSS 美化主题
+在酒馆的扩展管理页安装 [ST-Overclocking-Engine](https://github.com/LiarMTTT/ST-Overclocking-Engine)，或将对应版本的目录放在 `public/scripts/extensions/third-party/ST-Overclocking-Engine` 下。刷新酒馆后，点击右上角的调节按钮，或从扩展抽屉打开「酒馆超频引擎」。默认沿用酒馆界面。`Alt + S` 切换加速开关。
 
----
+| 页面 | 常用操作 |
+| --- | --- |
+| 性能设置 | 开关视口加速、重新识别设备、切换档位，或展开精细调整 |
+| 前端体检 | 扫描当前聊天已加载的内嵌页面，按楼层检查，选择保留楼层或发送统计 |
+| TW 互联 | 配对电脑、查看本地日志、导出诊断包，按需展开高级工具 |
 
-## 真实 PC 实测性能提升（Ryzen 9 7950X + RTX 4060 Ti · Chrome 158）
+### 玩长聊天
 
-| 实测场景 | 原版 SillyTavern | 开启酒馆超频引擎 (`v0.4.0`) | 实测改善幅度 |
-| :--- | :---: | :---: | :---: |
-| **300 楼长存档（1.56 MB）冷启动首屏** | `2,592 ~ 2,925 ms` | **`335 ~ 468 ms`** | **提速 5.5x ~ 8.7x (`-82% ~ -88%`)** |
-| **主舞台 `#sheld` 挂载 DOM 节点数** | `24,747` 个节点 | **`490` 个节点** | **精简 `-98.0%`** |
-| **500 楼重度沙箱档存活 `<iframe>` 实例** | `120` 个全量常驻 | **`2` 个活跃尾窗**（历史楼层按需零重载唤醒） | **内存沙箱减负 `-98.3%`** |
-| **80 分片 AI 流式吐字主线程耗时** | `76 ~ 318 ms`（81 次全量正则+重排） | **`8.4 ~ 10.7 ms`**（流式期间 0 次重排，收尾 1 次精排） | **CPU 减负 `-86% ~ -97%`** |
-| **29 应用沙箱全量巡检总耗时** | `7,032 ~ 8,522 ms` | **`1,580 ~ 2,075 ms`** | **提速 3.9x ~ 4.5x (`-72% ~ -80%`)** |
-| **长历史连续快速滚动帧率 & 长任务阻塞** | `20.8 ~ 32.8 FPS`（36~45 次 >50ms 卡顿） | **`51.7 ~ 56.1 FPS`（`0` 次长任务卡顿）** | **告别掉帧卡顿** |
+- 扩展保留可见楼层、邻近缓冲、真实末楼、编辑中的消息和手动保留的楼层。离得较远的页面会卸载，滚回时再渲染。**未保留的页面会丢失只存在于页面内存里的状态**。有进度的卡内应用请先保存。
+- 若要保留一个前端，打开该楼层，等待页面呈现后运行体检，点「保留楼层」。结束时解除保留。关闭超频或切换聊天会清除保留标记。缓冲中的脚本仍可能运行。
+- 关闭加速时会恢复酒馆的原生消息加载范围。若有草稿超出这个范围，OCE 会带你回到编辑位置，保存或取消后再关闭。不会替你提交草稿。
+- 普通文本流式回复可合并多次预览更新。续写、代写、切换候选，以及含推理、工具调用或图片的特殊流程交给酒馆处理。停止生成时会尝试保留已经收到的文字。
+- 自动档按当前设备估算。高刷、均衡、移动、省电、轻量五档的目标帧率分别为 120、60、45、30、15 fps。目标值和实际帧率可能不同。手动性能参数按酒馆账号和当前浏览器保留，切换设备后可重新识别。浏览器禁止本地存储时，手动参数可能只在本次会话有效。
 
----
+### 体检角色卡
 
-## 六大核心特性
+1. 将目标楼层滚入视口。检查静置时的卡顿可点「开始扫描」，采样 3 秒。需要操作卡内按钮或滚动时点「边操作边测」，收起面板采样 5 秒，点顶部浮条查看结果。
+2. 对照「代码声明」和「运行观测」。前者检查已加载页面的内联脚本，后者只统计采样中能观察到的新任务和耗时。早已启动的定时器可能只在左栏出现。一次没有看到清理，不能证明页面泄漏。
+3. 短周期提示的阈值是 100 毫秒及以下，长任务是 50 毫秒及以上。先看长任务和离屏活动，再决定是否延长周期、改为事件触发或拆分计算。按实际交互重复采样验证。
+4. 单次最多检查 32 个页面，每页最多读取 65,536 个字符。跨域页面、外链脚本、动态生成的代码或缺少浏览器性能接口时，信息会不完整。扫描不发起外链下载，不执行读到的源码。关闭面板会取消本次扫描，切换聊天清除上次体检。
 
-1. **SSE 流式输出零重排合并 (`src/hijack/stream-interceptor.js`)**
-   - 在首个流式分片无侵入接管 `StreamingProcessor.prototype.onProgressStreaming(messageId, text, isFinal)`：流式中间帧仅同步内存 `chat[messageId].mes` 并按当前芯片挡位（`12~60 Hz`）合并刷新到隔离轻量层 `#st-fast-stream`，**100% 跳过流式期间高频重复的正则格式化与同步回流**；收尾帧 (`isFinal === true`) 精确放行 1 次原生完整渲染，与下游插件事件零差异衔接。
-2. **原位 `#chat` 活跃尾窗 + 零重载唤醒历史沙箱 (`src/hijack/tail-window.js`)**
-   - 严格保持 `body > #sheld > #chat` 原生 DOM 祖先链（免疫 `ST v1.18+` 顶部主题预览区的同名 `#sheld` 干扰），默认仅在 `#chat` 保留最新 `K = 2` 层（可调 `K = 1..6`），并支持点击任意历史楼层的 **`[⚡ 唤醒此楼沙箱]`** 原地升序插入，已挂载的尾窗 `<iframe>` **0 重载、0 丢状态**。
-3. **O(log N) 树状数组变高虚拟历史轨道 (`src/stage/virtual-history.js`)**
-   - 基于 **Fenwick Tree（树状数组）** 动态测高索引，百楼至数千楼长档在 DOM 中始终仅维持十余张轻量卡片；历史楼层的重型 HTML / `<script>` / `<iframe>` 自动转为零开销休眠卡片。
-4. **PC / 移动端芯片型号自动定档 + 手动细调面板 (`src/core/hardware-profiler.js` + `src/stage/settings-panel.js`)**
-   - 自动识别桌面显卡（`RTX 50/40/30/20`、`RX 9000/7000/6000`、`Radeon 780M/890M`、`Apple M1~M4`、`Intel Arc/Iris/UHD`、`SwiftShader` 软渲染）与手机平板芯片（骁龙 `Adreno`、天玑 `Immortalis/Mali`、`iPhone/iPad`、麒麟/鸿蒙），自动匹配 **5 大性能挡位**（`120Hz 旗舰满血` / `60Hz 均衡` / `45Hz 移动温控` / `30Hz 省电` / `15Hz 极限救砖`）。
-   - 同时挂载在**酒馆顶部「扩展」设置栏**与**右上角舞台 HUD `⚡` 弹窗**，支持 25 项芯片型号手动校准与全参数滑块微调（帧率上限、流式刷新 Hz、尾窗 K、预加载层数、DPR 倍率、毛玻璃与动画开关）。
-5. **SillyDroid 安卓一体包专属主动适配**
-   - 自动探测 `window.SillyDroidAndroidHostBridge`（兼容 `Android WebView` 与 `GeckoView` 火狐双内核）：针对手机同机同时运行 Linux Node.js 后端与前端浏览器的算力共享特性，智能切入 `45Hz 移动温控档`（若读取到安卓系统**省电模式、机身发热控温或 ≤15% 低电量**则自动降为 `30Hz 省电档`）。
-   - 采用 `100dvh` 动态视口高度 + `safe-area-inset` 全面屏安全边距，完美适配 SillyDroid `50%~100%` 界面密度缩放与安卓软键盘顶起；检测到 SillyDroid 内置 `glass` 毛玻璃主题时自动开启美化兼容，并防误触顶部下拉刷新与避让右侧悬浮日志球。
-6. **`📡 TavernWeave (TW) 同 Wi-Fi 6 位 PIN 码联调 · 实机截图 & 开启前后性能/发热 A/B 对比 (`src/telemetry/*`)**
-   - **同一网络 6 位纯数字 PIN 码免输 IP 配对**：支持**双向配对**——电脑端运行 TW 的 `oce-lan-bridge.mjs serve` 开启接收台后，**手机端（如 SillyDroid）无需安装任何后端插件**，直接在右上角展开 `📡 日志` 输入 6 位 PIN 码即可直连电脑；若安装了可选后端插件 `server-plugin`，也可由电脑端通过 `--pin <6位码>` 自动扫描同网段认领。
-   - **实机画面截图与性能/发热控制对比直传 PC**：电脑端可远程（或在手机面板一键）触发**实机视口 `.png` 截图 + 布局坐标检测**（免 ADB、免录屏授权），以及**一键自动对比 OCE 开启前后的帧率、DOM/Iframe 内存占用、SillyDroid 安卓真实机身热状态 (`thermalStatus`) 与发热负载评分**，自动回传完整报告与前后对比图到电脑目录。
-   - **⚠️ 云酒馆边界声明（重要）**：**6 位 PIN 码直连配对仅支持「同一局域网 / 同一 Wi-Fi」（或同机本地酒馆）**。**云酒馆 / 公网远程服务器部署暂不支持 PIN 码远程配对调试**（未内置公网穿透中继），云酒馆环境请直接点击诊断面板右下角的 **`📥 下载脱敏诊断包 (.json)`** 离线导出发给开发端排查。
+### 在电脑上看统计
 
----
+需要包含电脑诊断台的 TavernWeave 源码或技能目录，以及电脑上的 Node.js。Windows 用户双击 `skills/sillytavern-runtime-debug/scripts/oce-console.cmd`。Agent 在 TavernWeave 根目录执行第一条命令打开窗口，第二条只打印本机窗口地址，第三条读取最近一次保存的统计。
 
-## 安装方法
-
-### 方式 A：在 SillyTavern 或 SillyDroid 中通过 GitHub 地址一键安装（推荐）
-1. 打开酒馆顶部的 **扩展（Extensions）→ 安装扩展（Install Extension）**（或在 **SillyDroid 宿主设置页 → 扩展管理**）；
-2. 填入本仓库 GitHub 地址：
-   ```text
-   https://github.com/LiarMTTT/ST-Overclocking-Engine
-   ```
-3. 安装完成后刷新页面即自动启用（快捷键 `Alt + S` 可随时一键对比原版 / 超频舞台模式）。
-
-### 方式 B：手动放入本地扩展目录
-```bash
-cp -r ST-Overclocking-Engine <SillyTavern根目录>/public/scripts/extensions/third-party/ST-Overclocking-Engine
+```powershell
+node skills/sillytavern-runtime-debug/scripts/oce-console.mjs
+node skills/sillytavern-runtime-debug/scripts/oce-console.mjs --no-open
+node skills/sillytavern-runtime-debug/scripts/oce-console.mjs snapshot
 ```
 
-### 可选：启用同 Wi-Fi 局域网远程日志排障后端插件
-```bash
-node public/scripts/extensions/third-party/ST-Overclocking-Engine/scripts/install-server-plugin.mjs <SillyTavern根目录>
-```
-重启酒馆后点击右上角控制台 **`📡 远程日志`** 即可生成 6 位配对码链接。
+1. 电脑上选择「仅本机」或「同一网络」，点击「开启接收」。同机只需输入 6 位配对码，跨设备还需填写电脑显示的局域网 IPv4 地址。只在可信网络开启同网接收。默认端口为 18920。
+2. 酒馆中打开「TW 互联」完成配对，实时性能区自动更新。体检报告只有点击「发送至 TW」才发送。电脑端可按楼层搜索、筛选、展开详情和导出。
+3. 窗口只收性能数字、楼层编号、时间和固定状态，不接收正文、脚本、日志或截图。最新统计保存在电脑临时目录的 `tw-oce-console/latest-telemetry.json`。配对码不写入该文件。核对时间后再把文件用于排查。
+4. 停止接收后仍可查看当前结果。再次开启接收将开始新会话。云酒馆和公网没有配对中继。网络受限时，可在「本机诊断与日志」导出本地文件，分享前检查是否含私人内容。
 
----
+普通扫描和电脑诊断台均不依赖酒馆后端插件。旧版日志接收器、截图、开关对比和可选后端在「高级调试工具」中，可能涉及日志、画面和调试指令。只有确有需要时才启用。仅当主动连接可选后端后，插件才自动向该后端同步诊断日志。旧版后端安装脚本保留在 `scripts/install-server-plugin.mjs`，安装及开启网络监听需单独决定。
 
-## 开发者接口与兼容别名
+## 开发与验证
 
-插件在全局同时暴露 `window.STOverclockingEngine` 与向后兼容别名 `window.STStageHost`：
+`window.STOverclockingEngine` 和兼容别名 `window.STStageHost` 指向同一实例。
 
 ```js
-// 读取当前芯片识别结果、SillyDroid 宿主状态与实时性能遥测
-window.STOverclockingEngine.getPerformanceState();
-window.STOverclockingEngine.getSillyDroidStatus();
-window.STOverclockingEngine.getTelemetry();
+const oce = window.STOverclockingEngine;
+oce.openSettings('lifecycle');
+oce.getPerformanceState();
+oce.getSillyDroidStatus();
+oce.getTelemetry();
 ```
 
-## 本地自动化测试
+在 OCE 根目录运行 `npm test`。测试覆盖视口、编辑保护、流式交接、设备档位、体检与互联。存在相邻的 TavernWeave 源码时会使用其中的接收器，独立检出时使用本地协议测试服务。可用 `OCE_TW_BRIDGE` 指定接收器路径。
 
-```bash
-npm test
-```
+实现边界见 [架构说明](ARCHITECTURE.md)。[旧版基准记录](BENCHMARK_REPORT.md) 只反映当时的环境和版本。浏览器窄屏验证不能替代安卓设备上的触控、发热和实际网络测试。
