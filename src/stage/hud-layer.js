@@ -243,7 +243,7 @@ export function createHudLayer({
     galBacklogOpen = Boolean(next);
     const doc = bridge.getDocument();
     if (doc?.body) {
-      doc.body.classList.toggle('st-gal-backlog-open', galBacklogOpen);
+      (doc.documentElement?.classList ?? doc.body.classList).toggle('st-gal-backlog-open', galBacklogOpen);
     }
     if (galBacklogBtnEl) {
       galBacklogBtnEl.classList.toggle('is-active', galBacklogOpen);

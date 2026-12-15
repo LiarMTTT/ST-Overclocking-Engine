@@ -429,7 +429,7 @@ export function createSettingsPanel({
       : '开启后，远处楼层将按需加载。';
     b.hudPillCb.checked = state.showHudPill !== false;
 
-    const memPart = hw.memoryGb > 0 ? ` · ${hw.memoryGb}GB 内存` : '';
+    const memPart = hw.memoryGb > 0 ? ` · 浏览器估算内存 ${hw.memoryGb} GB` : '';
     const sd = hw.sillyDroid;
     const sdBattPart = (sd?.detected && sd.batteryPercent !== null)
       ? ` · 电量 ${sd.batteryPercent}%${sd.isCharging ? ' 充电中' : ''}`

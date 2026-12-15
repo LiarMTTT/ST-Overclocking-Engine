@@ -940,6 +940,42 @@ async function runTests() {
       captureScreenshotFn() { throw new Error('capture cancelled'); },
     }), /capture cancelled/);
     assert.equal(active, false, 'failed comparison restores the original preference');
+    for (const reason of ['layout', 'chat']) {
+      let disconnects = 0;
+      let tick = 0;
+      const chat = [{}];
+      const scroller = {
+        scrollTop: 83,
+        clientHeight: 400,
+        get scrollHeight() {
+          if (reason === 'layout' && tick === 2) throw new Error('height unavailable');
+          return 4000;
+        },
+      };
+      const win = {
+        performance: { now: () => tick * 16 },
+        requestAnimationFrame(cb) {
+          queueMicrotask(() => {
+            if (++tick === 2 && reason === 'chat') {
+              chat[0] = {};
+              scroller.scrollTop = 65;
+            }
+            cb(tick * 16);
+          });
+        },
+        PerformanceObserver: class {
+          observe() {}
+          disconnect() { disconnects++; }
+        },
+      };
+      await assert.rejects(runAutomatedAbComparison({
+        win, doc: null, phaseDurationMs: 50,
+        host: { ...comparisonHost, bridge: { getChat: () => chat, getChatElement: () => scroller } },
+      }), reason === 'layout' ? /height unavailable/ : /聊天已变化/);
+      assert.equal(disconnects, 1, 'release phase observer on interruption');
+      assert.equal(active, false, 'restore the previous acceleration state');
+      assert.equal(scroller.scrollTop, reason === 'layout' ? 83 : 65, 'never move the new chat');
+    }
 
     assert.ok(fs.existsSync(path.join(tmpOutDir, 'latest-screenshot.png')), 'latest-screenshot.png saved on PC');
     assert.ok(fs.existsSync(path.join(tmpOutDir, 'latest-ab-report.md')), 'latest-ab-report.md saved on PC');

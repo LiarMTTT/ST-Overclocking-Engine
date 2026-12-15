@@ -37,43 +37,43 @@
 }
 
 /* Visible active `.mes` acts as native browser scroll anchor during touch flings */
-body.st-stage-mode #chat > .mes {
+html.st-stage-mode #chat > .mes {
   overflow-anchor: auto;
 }
 
 /* Frozen warm buffer outside active screen: skip off-screen layout/paint while holding exact height */
-body.st-stage-mode #chat > .mes.st-oce-frozen {
+html.st-stage-mode #chat > .mes.st-oce-frozen {
   content-visibility: auto;
   overflow-anchor: none;
 }
 
 /* Hide redundant "Show more messages" button while smooth viewport windowing handles all floors */
-body.st-stage-mode #chat > #show_more_messages {
+html.st-stage-mode #chat > #show_more_messages {
   display: none !important;
 }
 
 /* SillyDroid Android Host: prevent accidental top-1/3 WebView pull-to-refresh while scrolling history */
-body.st-stage-mode.st-sillydroid-host,
-body.st-stage-mode.st-sillydroid-host #chat {
+html.st-stage-mode.st-sillydroid-host body,
+html.st-stage-mode.st-sillydroid-host #chat {
   overscroll-behavior-y: contain;
 }
 
 /* Optional Low-End Potato Mode ONLY (`st-strip-backdrop-blur`): strip blur while keeping #send_form opaque! */
-body.st-stage-mode.st-strip-backdrop-blur #chat,
-body.st-stage-mode.st-strip-backdrop-blur #chat .mes {
+html.st-stage-mode.st-strip-backdrop-blur #chat,
+html.st-stage-mode.st-strip-backdrop-blur #chat .mes {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
 
-body.st-stage-mode.st-strip-backdrop-blur #send_form,
-body.st-stage-mode.st-strip-backdrop-blur #top-bar {
+html.st-stage-mode.st-strip-backdrop-blur #send_form,
+html.st-stage-mode.st-strip-backdrop-blur #top-bar {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   background-color: var(--SmartThemeBlurTintColor, rgba(22, 25, 34, 0.96)) !important;
 }
 
 /* Eco / Potato tier optional motion reduction */
-body.st-stage-mode.st-reduce-motion .st-fast-stream-dot {
+html.st-stage-mode.st-reduce-motion .st-fast-stream-dot {
   animation: none !important;
 }
 
@@ -105,11 +105,11 @@ body.st-stage-mode.st-reduce-motion .st-fast-stream-dot {
 }
 
 /* Deferred active floor while `#st-fast-stream` renders coalesced tokens */
-body.st-stage-mode #chat > .mes.st-mes-streaming-deferred {
+html.st-stage-mode #chat > .mes.st-mes-streaming-deferred {
   opacity: 0.55;
 }
 
-body.st-stage-mode #chat > .mes.st-mes-streaming-deferred .mes_text {
+html.st-stage-mode #chat > .mes.st-mes-streaming-deferred .mes_text {
   max-height: 28px;
   overflow: hidden;
 }
@@ -214,11 +214,11 @@ body.st-stage-mode #chat > .mes.st-mes-streaming-deferred .mes_text {
 }
 
 .st-stage-hud[hidden],
-body.st-hide-hud-pill .st-stage-hud {
+html.st-hide-hud-pill .st-stage-hud {
   display: none !important;
 }
 
-body.st-sillydroid-bubble .st-stage-hud {
+html.st-sillydroid-bubble .st-stage-hud {
   right: calc(52px + env(safe-area-inset-right, 0px));
   max-width: calc(100vw - 64px);
 }
@@ -310,17 +310,17 @@ body.ph-fs-story-stage .st-stage-hud {
 }
 
 #st-stage-canvas[hidden],
-body.st-oce-native-ui #st-stage-canvas {
+html.st-oce-native-ui #st-stage-canvas {
   display: none !important;
 }
 
-body.st-stage-mode[data-stage-layout="theater"] > #sheld {
+html.st-stage-mode body[data-stage-layout="theater"] > #sheld {
   width: min(860px, 92vw) !important;
   max-width: min(860px, 92vw) !important;
   margin: 0 auto !important;
 }
 
-body.st-stage-mode[data-stage-layout="gal"]:not(.st-gal-backlog-open) > #sheld {
+html.st-stage-mode:not(.st-gal-backlog-open) body[data-stage-layout="gal"] > #sheld {
   top: auto !important;
   bottom: 10px !important;
   height: min(38dvh, 360px) !important;

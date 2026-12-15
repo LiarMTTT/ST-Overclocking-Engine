@@ -150,8 +150,8 @@ export function captureViewportLayoutMap(winOrOpts = globalThis.window, docArg =
   return {
     capturedAt: new Date().toISOString(),
     viewport: { width: vw, height: vh, dpr },
-    oceStageMode: Boolean(doc?.body?.classList?.contains?.('st-stage-mode')),
-    oceNativeUi: Boolean(doc?.body?.classList?.contains?.('st-oce-native-ui')),
+    oceStageMode: Boolean((doc?.documentElement?.classList ?? doc?.body?.classList)?.contains?.('st-stage-mode')),
+    oceNativeUi: Boolean((doc?.documentElement?.classList ?? doc?.body?.classList)?.contains?.('st-oce-native-ui')),
     topBarRect,
     hudRect,
     chatRect,

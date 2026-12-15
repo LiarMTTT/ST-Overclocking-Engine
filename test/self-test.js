@@ -6,8 +6,10 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   createStageHost,
+  createFastStreamDomView,
   createBridge,
   buildScriptJsCandidates,
   buildPowerUserCandidates,
@@ -571,8 +573,9 @@ async function runAllTests() {
   await host.init();
 
   assert.equal(harness.win.STStageHost, host, 'Exposes window.STStageHost');
-  assert.ok(harness.doc.body.classList.contains('st-stage-mode'));
-  assert.ok(harness.doc.body.classList.contains('st-oce-native-ui'), 'Defaults to 100% Native SillyTavern UI mode');
+  assert.ok(harness.doc.documentElement.classList.contains('st-stage-mode'));
+  assert.ok(!harness.doc.body.classList.contains('st-stage-mode'), 'leave ST keyboard observer scope untouched');
+  assert.ok(harness.doc.documentElement.classList.contains('st-oce-native-ui'), 'Defaults to 100% Native SillyTavern UI mode');
   assert.equal(harness.chatEl.parentElement, harness.sheld, '#chat parent #sheld is 100% preserved');
   assert.equal(harness.chatEl.reparentMoves, 0, '#chat was NEVER moved via appendChild/insertBefore');
   assert.equal(harness.sheld.children[0].id, 'chat', '#sheld direct child #chat untouched in native flow');
@@ -702,6 +705,46 @@ async function runAllTests() {
     );
   }
 
+  {
+    const h = createMockStHarness(1);
+    const view = createFastStreamDomView({ bridge: createBridge(h.deps) });
+    const c = h.chatEl;
+    c.scrollHeight = 2200;
+    c.clientHeight = 600;
+    for (const [auto, waifu, distance, follow] of [
+      [true, false, 0, true], [true, false, 4, true], [true, false, 5, false],
+      [true, false, 80, false], [false, false, 0, false], [true, true, 1, false],
+    ]) {
+      h.power_user.auto_scroll_chat_to_bottom = auto;
+      h.power_user.waifuMode = waifu;
+      const before = c.scrollTop = 1600 - distance;
+      view.render({ messageId: 0, text: 'next chunk' });
+      assert.equal(c.scrollTop, follow ? 2200 : before, 'stream only follows an enabled, bottom-aligned chat');
+    }
+    let onResize;
+    let released = 0;
+    h.win.ResizeObserver = class {
+      constructor(fn) { onResize = fn; }
+      observe() {}
+      disconnect() { released++; }
+    };
+    h.power_user.waifuMode = false;
+    c.scrollTop = 1600;
+    view.render({ messageId: 0, text: 'one line' });
+    assert.equal(c.scrollTop, 1600, 'no forced layout after a text update');
+    c.scrollHeight = 2300;
+    onResize();
+    assert.equal(c.scrollTop, 2300);
+    c.scrollTop = 1700;
+    view.render({ messageId: 0, text: 'two lines' });
+    c.scrollTop -= 80;
+    onResize();
+    assert.equal(c.scrollTop, 1620, 'user movement wins over deferred follow');
+    view.hide();
+    assert.equal(released, 1);
+    view.destroy();
+  }
+
   console.log('▶ [6/10] Testing HUD Modes, Native Drawer, Alt+S Mode Switch & Clean Prototype Restoration...');
   {
     host.setLayoutMode('gal');
@@ -709,7 +752,7 @@ async function runAllTests() {
 
     host.openDrawer();
     assert.equal(host.nativeDrawer.isOpen(), true);
-    assert.ok(harness.doc.body.classList.contains('st-native-drawer-open'));
+    assert.ok(harness.doc.documentElement.classList.contains('st-native-drawer-open'));
 
     // `Alt+S` hotkey toggles back to stock SillyTavern mode
     harness.win.dispatchKey({
@@ -915,7 +958,7 @@ async function runAllTests() {
     assert.equal(hostPerf.getTelemetry().streamHz, 20);
     assert.equal(hostPerf.getTailSize(), 4);
     assert.equal(hostPerf.getTelemetry().canvasEnabled, false);
-    assert.ok(hPerf.doc.body.classList.contains('st-reduce-motion'));
+    assert.ok(hPerf.doc.documentElement.classList.contains('st-reduce-motion'));
 
     // Fine-grained manual override -> automatically flips tier to `custom`
     hostPerf.updatePerformanceConfig({ fpsCap: 75, streamHz: 36, overscan: 7, dprCap: 1.5, backdropPolicy: 'keep' });
@@ -924,13 +967,13 @@ async function runAllTests() {
     assert.equal(hostPerf.getTelemetry().streamHz, 36);
     assert.equal(hostPerf.getOverscan(), 7);
     assert.equal(hostPerf.getTelemetry().dprCap, 1.5);
-    assert.ok(hPerf.doc.body.classList.contains('st-allow-backdrop-blur'));
+    assert.ok(hPerf.doc.documentElement.classList.contains('st-allow-backdrop-blur'));
 
     // Theme Beautification Compatibility toggle (`st-theme-compat` + `st-keep-topbar`)
     hostPerf.setThemeCompat(true, { keepNativeTopBar: true });
     assert.equal(hostPerf.isThemeCompatEnabled(), true);
-    assert.ok(hPerf.doc.body.classList.contains('st-theme-compat'));
-    assert.ok(hPerf.doc.body.classList.contains('st-keep-topbar'));
+    assert.ok(hPerf.doc.documentElement.classList.contains('st-theme-compat'));
+    assert.ok(hPerf.doc.documentElement.classList.contains('st-keep-topbar'));
 
     // Floating settings modal opens & closes cleanly
     const modalEl = hostPerf.openSettings();
@@ -942,9 +985,12 @@ async function runAllTests() {
     hostPerf.destroy();
   }
 
-  console.log('▶ [9/10] Testing SillyDroid Android Host Bridge (WebView + GeckoView), Thermal/Power-Save Step-Down, Glass Theme Auto-Link & v0.6.0 Global Alias...');
+  console.log('▶ [9/10] Testing SillyDroid Android Host Bridge (WebView + GeckoView), Thermal/Power-Save Step-Down, Glass Theme Auto-Link & Global Alias...');
   {
-    assert.equal(EXTENSION_VERSION, '0.6.0');
+    for (const name of ['manifest.json', 'package.json']) {
+      const meta = JSON.parse(readFileSync(new URL('../' + name, import.meta.url), 'utf8'));
+      assert.equal(EXTENSION_VERSION, meta.version, 'runtime version matches ' + name);
+    }
 
     const hDroid = createMockStHarness(60);
     hDroid.doc.documentElement.setAttribute('data-sillydroid-theme', 'glass');
@@ -1017,7 +1063,7 @@ async function runAllTests() {
     assert.equal(sdThermal.recommendedTier, 'eco');
 
     // Verify auto-enabling `themeCompat` when SillyDroid `data-sillydroid-theme="glass"` is present,
-    // body classes (`st-sillydroid-host`, `st-sillydroid-bubble`, `st-theme-compat`), and dual global aliases!
+    // Root classes (`st-sillydroid-host`, `st-sillydroid-bubble`, `st-theme-compat`), and dual global aliases!
     const hostDroid = createStageHost({
       injectedDeps: hDroid.deps,
       hardwareProfile: sd8g3Droid,
@@ -1029,9 +1075,9 @@ async function runAllTests() {
     assert.equal(hDroid.win.STStageHost, hostDroid, 'Maintains backward-compatible window.STStageHost alias');
     assert.equal(hostDroid.getPerformanceState().perfTier, 'mobile');
     assert.equal(hostDroid.isThemeCompatEnabled(), true, 'Auto-enables Theme Compatibility when SillyDroid glass theme is active');
-    assert.ok(hDroid.doc.body.classList.contains('st-theme-compat'));
-    assert.ok(hDroid.doc.body.classList.contains('st-sillydroid-host'));
-    assert.ok(hDroid.doc.body.classList.contains('st-sillydroid-bubble'));
+    assert.ok(hDroid.doc.documentElement.classList.contains('st-theme-compat'));
+    assert.ok(hDroid.doc.documentElement.classList.contains('st-sillydroid-host'));
+    assert.ok(hDroid.doc.documentElement.classList.contains('st-sillydroid-bubble'));
     assert.equal(hostDroid.getSillyDroidStatus().browserEngine, 'GECKOVIEW');
 
     // Legacy `extension_settings['st-stage-host']` seamless migration check
@@ -1040,7 +1086,7 @@ async function runAllTests() {
     assert.equal(hDroid.win.STStageHost, undefined);
   }
 
-  console.log('▶ [10/10] Testing v0.6.0 Bidirectional Viewport Window (Dynamic Mount / Freeze / Unload), Exact 1:1 Spacer Height Conservation & HUD Pill Toggle...');
+  console.log('▶ [10/10] Testing Bidirectional Viewport Window (Dynamic Mount / Freeze / Unload), Exact 1:1 Spacer Height Conservation & HUD Pill Toggle...');
   {
     const hScroll = createMockStHarness(300);
     hScroll.chatEl.clientHeight = 600;
@@ -1107,7 +1153,7 @@ async function runAllTests() {
     assert.equal(hostScroll.isHudPillVisible(), true);
     hostScroll.setHudPillVisible(false);
     assert.equal(hostScroll.isHudPillVisible(), false);
-    assert.ok(hScroll.doc.body.classList.contains('st-hide-hud-pill'));
+    assert.ok(hScroll.doc.documentElement.classList.contains('st-hide-hud-pill'));
     assert.equal(hostScroll.hudLayer.getElement().hidden, true);
 
     const editor = hScroll.doc.createElement('textarea');
@@ -1118,6 +1164,12 @@ async function runAllTests() {
     hostScroll.scrollToFloor(246);
     assert.equal(edited.parentNode, hScroll.chatEl);
     assert.equal(editor.value, 'draft');
+    const liveRows = hScroll.chatEl.children.filter(n => n.classList.contains('mes'));
+    assert.ok(liveRows.length > 5);
+    const helperLimit = hScroll.power_user.chat_truncation;
+    assert.equal(helperLimit, liveRows.length, 'expose all mounted rows to render-limit extensions');
+    for (const row of liveRows.slice(0, Math.max(0, liveRows.length - helperLimit))) row.remove();
+    assert.equal(edited.parentNode, hScroll.chatEl, 'end-of-generation trimming cannot evict a draft');
     hostScroll.dehydrateFloor(120);
     assert.equal(edited.parentNode, hScroll.chatEl, 'Unpin does not destroy an editor');
     hScroll.power_user.chat_truncation = 37;
@@ -1141,10 +1193,82 @@ async function runAllTests() {
     assert.equal(hostScroll.scrollToFloor(null), false);
     assert.equal(hostScroll.scrollToFloor(''), false);
     hostScroll.destroy();
+    assert.ok(!hScroll.doc.documentElement.classList.contains('st-hide-hud-pill'));
+    assert.ok(!hScroll.doc.documentElement.classList.contains('st-stage-mode'));
     assert.equal(hScroll.chatEl.children.filter(n => n.classList.contains('mes')).length, 37);
   }
 
-  console.log('\n✅ ALL ST-OVERCLOCKING ENGINE (酒馆超频引擎) v0.6.0 ARCHITECTURAL SELF-TESTS PASSED (10/10 suites, 0 errors)!');
+  // clearChat removes the viewport before ST has finished loading its data.
+  {
+    const h = createMockStHarness(60);
+    const host = createStageHost({ injectedDeps: h.deps, initialTailSize: 5, enableTelemetry: false });
+    await host.init();
+    h.chatEl.dispatchEvent({ type: 'scroll' });
+    for (const row of [...h.chatEl.children]) row.remove();
+    h.flushRaf();
+    assert.equal(h.chatEl.children.length, 0, 'old scroll cannot recreate the previous chat');
+    host.disableStageMode({ persist: false });
+    assert.equal(h.chatEl.children.length, 0, 'off during save leaves the old chat cleared');
+    h.chat.splice(0, 10);
+    host.enableStageMode({ persist: false });
+    assert.equal(h.chatEl.children.length, 0, 'on during loading waits for native print');
+    h.flushRaf();
+    assert.equal(h.chatEl.children.length, 0, 'queued scroll leaves the native loading gap empty');
+    h.chatEl.dispatchEvent({ type: 'scroll' });
+    h.flushRaf();
+    assert.equal(h.chatEl.children.length, 0, 'scroll from clearing the chat cannot mount a second tail');
+    for (let id = 45; id < 50; id++) host.bridge.addOneMessage(h.chat[id], { forceId: id });
+    await h.eventSource.emit(host.bridge.getEventTypes().CHAT_CHANGED);
+    assert.deepEqual(h.chatEl.children.filter(n => n.classList.contains('mes')).map(n => +n.getAttribute('mesid')),
+      [45, 46, 47, 48, 49], 'resume with exactly one native tail');
+    assert.equal(host.scrollToFloor(15), true);
+    host.destroy();
+  }
+
+  // A steady scroll must not synchronously measure every live row again.
+  for (const observed of [true, false]) {
+    const h = createMockStHarness(60);
+    let notify, reads = 0, gap = 0;
+    h.chatEl.clientHeight = 520;
+    h.chatEl.scrollHeight = 8400;
+    h.win.getComputedStyle = node => {
+      if (node.classList?.contains('mes')) reads++;
+      return { rowGap: String(gap), marginTop: '0', marginBottom: '0' };
+    };
+    if (observed) h.win.ResizeObserver = class {
+      constructor(fn) { notify = fn; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    const host = createStageHost({ injectedDeps: h.deps, initialTailSize: 5, enableTelemetry: false });
+    await host.init();
+    const scroll = () => {
+      h.chatEl.scrollTop = 7880;
+      h.chatEl.dispatchEvent({ type: 'scroll' });
+      h.flushRaf();
+    };
+    scroll();
+    reads = 0;
+    const tail = h.chatEl.querySelector('.mes[mesid="59"]');
+    tail.offsetHeight = 233;
+    if (observed) {
+      scroll();
+      assert.equal(reads, 0, 'stable observed rows skip margin reads');
+      notify([{ target: tail }]);
+    } else {
+      scroll();
+      assert.ok(reads >= 5, 'without ResizeObserver, keep the synchronous fallback');
+    }
+    const index = host.virtualHistory.getHeightIndex();
+    assert.equal(index.getHeight(59), 233);
+    gap = 7;
+    scroll();
+    assert.equal(index.getHeight(59), 240, 'chat gap invalidates cached outer heights');
+    host.destroy();
+  }
+
+  console.log('\n✅ ALL ST-OVERCLOCKING ENGINE (酒馆超频引擎) v' + EXTENSION_VERSION + ' ARCHITECTURAL SELF-TESTS PASSED (10/10 suites, 0 errors)!');
 }
 
 runAllTests().catch((err) => {

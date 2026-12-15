@@ -347,12 +347,21 @@ export function createFastStreamDomView({ bridge }) {
   let speakerEl = null;
   let floorBadgeEl = null;
   let textBodyEl = null;
+  let resizeObserver = null;
+  let followTop = null;
+
+  function releaseFollow() {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    followTop = null;
+  }
 
   function ensureMounted() {
     const doc = bridge.getDocument();
     if (!doc) return null;
 
     if (rootEl && rootEl.isConnected) return rootEl;
+    releaseFollow();
 
     const existing = doc.getElementById('st-fast-stream');
     if (existing) {
@@ -449,11 +458,13 @@ export function createFastStreamDomView({ bridge }) {
       }
     }
 
-    let shouldAutoScroll = false;
-    if (scrollBox) {
-      const distFromBottom = (scrollBox.scrollHeight || 0) - (scrollBox.scrollTop || 0) - (scrollBox.clientHeight || 0);
-      shouldAutoScroll = distFromBottom < 180;
-    }
+    // Respect ST's own follow preference and its five-pixel bottom tolerance.
+    // Someone reading a few lines above the tail must not be pulled back.
+    const prefs = bridge.getPowerUser?.();
+    const top = scrollBox?.scrollTop;
+    const shouldAutoScroll = scrollBox && prefs?.auto_scroll_chat_to_bottom !== false && !prefs?.waifuMode &&
+      Math.abs(scrollBox.scrollHeight - scrollBox.clientHeight - top) < 5;
+    followTop = shouldAutoScroll ? top : null;
 
     if (el.hidden) el.hidden = false;
     if (!el.classList.contains('is-active')) el.classList.add('is-active');
@@ -466,15 +477,30 @@ export function createFastStreamDomView({ bridge }) {
     const badge = `#${mesIdStr}`;
     if (floorBadgeEl && floorBadgeEl.textContent !== badge) floorBadgeEl.textContent = badge;
 
-    // Pure `textContent` write inside `contain: content` layer: zero HTML parse, zero layout thrash
+    // A plain text preview keeps partial tokens out of the native markdown renderer.
     textBodyEl.textContent = text;
 
-    if (shouldAutoScroll && scrollBox) {
+    if (!shouldAutoScroll || resizeObserver) return;
+    const Observer = bridge.getWindow?.()?.ResizeObserver;
+    if (typeof Observer !== 'function') {
       scrollBox.scrollTop = scrollBox.scrollHeight;
+      return;
     }
+    // Only a change in preview height needs a scroll. Let layout finish before
+    // reading the new height, and give any intervening user scroll priority.
+    resizeObserver = new Observer(() => {
+      const current = bridge.getPowerUser?.();
+      if (followTop === null || el.hidden || !el.isConnected ||
+          current?.auto_scroll_chat_to_bottom === false || current?.waifuMode ||
+          scrollBox.scrollTop < followTop - 4) return;
+      scrollBox.scrollTop = scrollBox.scrollHeight;
+      followTop = null;
+    });
+    resizeObserver.observe(el);
   }
 
   function hide() {
+    releaseFollow();
     if (!rootEl) return;
     rootEl.hidden = true;
     rootEl.classList.remove('is-active');
@@ -577,7 +603,8 @@ export function createStreamInterceptor({
   }
 
   function install() {
-    fastStreamView.ensureMounted();
+    // The first preview mounts itself. During a chat switch #chat belongs
+    // to ST until printMessages has populated the new conversation.
     tryCapturePrototype();
 
     const evSource = bridge.getEventSource();

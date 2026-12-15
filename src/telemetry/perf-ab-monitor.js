@@ -100,6 +100,7 @@ export async function measureRuntimePhase({
   host = null,
   durationMs = 1600,
   runScrollSweep = true,
+  isCurrent = () => true,
 }) {
   const thermalStart = await sampleThermalAndPowerState(win, doc);
   const chatEl = host?.bridge?.getChatElement?.()
@@ -141,8 +142,10 @@ export async function measureRuntimePhase({
   const startTs = nowFn();
   let prevTs = startTs;
 
-  await new Promise((resolve) => {
-    const step = (stamp) => {
+  try {
+    while (true) {
+      const stamp = await new Promise(resolve => rafFn(resolve));
+      if (!isCurrent()) throw new Error('聊天已变化，已取消本次性能对比。');
       const curr = typeof stamp === 'number' ? stamp : nowFn();
       const dt = curr - prevTs;
       prevTs = curr;
@@ -170,20 +173,11 @@ export async function measureRuntimePhase({
         }
       }
 
-      if (elapsed >= durationMs) {
-        resolve();
-      } else {
-        rafFn(step);
-      }
-    };
-    rafFn(step);
-  });
-
-  if (po) {
-    try { po.disconnect(); } catch {}
-  }
-  if (chatEl) {
-    chatEl.scrollTop = savedScrollTop;
+      if (elapsed >= durationMs) break;
+    }
+  } finally {
+    try { po?.disconnect(); } catch {}
+    if (chatEl && isCurrent()) chatEl.scrollTop = savedScrollTop;
   }
 
   const actualDurationSec = Math.max(0.2, (nowFn() - startTs) / 1000);
@@ -214,7 +208,7 @@ export async function measureRuntimePhase({
     tbtMsPerSec: totalBlockingTimeMs / actualDurationSec,
     p95FrameGapMs: p95Gap,
     streamHz: hostTele.stageEnabled ? (hostTele.streamHz || 30) : 60,
-    backdropStripped: Boolean(doc?.body?.classList?.contains?.('st-strip-backdrop-blur')),
+    backdropStripped: Boolean((doc?.documentElement?.classList ?? doc?.body?.classList)?.contains?.('st-strip-backdrop-blur')),
   });
 
   return {
@@ -280,8 +274,13 @@ export async function runAutomatedAbComparison({
     || null;
   const initialScrollTop = chatEl?.scrollTop;
   const initialTail = host.bridge?.getChat?.()?.at(-1);
+  const isCurrent = () => host.bridge?.getChat?.()?.at(-1) === initialTail;
+  function checkCurrent() {
+    if (!isCurrent()) throw new Error('聊天已变化，已取消本次性能对比。');
+  }
 
   async function measureMode(enabled) {
+    checkCurrent();
     let switchMs = null;
     if (host.isStageModeEnabled() !== enabled) {
       const start = nowMs();
@@ -294,19 +293,23 @@ export async function runAutomatedAbComparison({
       // the entire chat here would time out whenever chat_truncation is active.
       switchMs = Math.round((nowMs() - start) * 10) / 10;
       await settle(150);
+      checkCurrent();
     }
     if (chatEl && chatEl.scrollHeight > chatEl.clientHeight) {
       chatEl.scrollTop = chatEl.scrollHeight;
       await settle(200);
+      checkCurrent();
     }
     const metrics = await measureRuntimePhase({
       label: enabled ? 'OCE 超频开启' : '原版酒馆 (OCE 关闭)',
-      win, doc, host, durationMs: phaseDurationMs, runScrollSweep: true,
+      win, doc, host, durationMs: phaseDurationMs, runScrollSweep: true, isCurrent,
     });
+    checkCurrent();
     metrics.chatMountBlockingMs = switchMs;
     const screenshot = typeof captureScreenshotFn === 'function'
       ? await captureScreenshotFn({ windowObj: win, documentObj: doc, redactChatText })
       : null;
+    checkCurrent();
     return { metrics, screenshot };
   }
 
@@ -320,7 +323,7 @@ export async function runAutomatedAbComparison({
       else host.disableStageMode({ reprintNativeChat: true, persist: false });
       await settle(200);
     }
-    if (chatEl && initialScrollTop != null && host.bridge?.getChat?.()?.at(-1) === initialTail) {
+    if (chatEl && initialScrollTop != null && isCurrent()) {
       chatEl.scrollTop = initialScrollTop;
     }
   }

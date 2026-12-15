@@ -59,7 +59,7 @@ import {
 
 export const EXTENSION_NAME = 'st-overclocking-engine';
 export const LEGACY_EXTENSION_NAME = 'st-stage-host';
-export const EXTENSION_VERSION = '0.6.0';
+export const EXTENSION_VERSION = '0.7.0';
 
 const VALID_LAYOUTS = new Set(LAYOUT_MODES.map((m) => m.id));
 
@@ -276,21 +276,25 @@ export function createStageHost(options = {}) {
     }
   });
 
-  function applyBodyAttributes() {
+  function applyBodyAttributes({ destroying = false } = {}) {
     const doc = bridge.getDocument();
     if (!doc?.body) return;
+    // ST's keyboard observer scans a changed body class and adds focusout
+    // listeners to every scroll-reset container. Keep our flags above its
+    // subtree. Layout and tier attributes remain on body for theme selectors.
+    const flags = doc.documentElement?.classList ?? doc.body.classList;
     const sd = hardwareProfile?.sillyDroid;
     const isSillyDroid = Boolean(sd?.detected);
-    doc.body.classList.toggle('st-stage-mode', stageEnabled);
-    doc.body.classList.toggle('st-oce-native-ui', stageEnabled && layoutMode === 'native');
-    doc.body.classList.toggle('st-theme-compat', stageEnabled && (layoutMode === 'native' || themeCompat));
-    doc.body.classList.toggle('st-keep-topbar', stageEnabled && (layoutMode === 'native' || keepNativeTopBar));
-    doc.body.classList.toggle('st-allow-backdrop-blur', stageEnabled && perfConfig.backdropPolicy === 'keep');
-    doc.body.classList.toggle('st-strip-backdrop-blur', stageEnabled && perfConfig.backdropPolicy === 'strip');
-    doc.body.classList.toggle('st-reduce-motion', stageEnabled && Boolean(perfConfig.reduceMotion));
-    doc.body.classList.toggle('st-sillydroid-host', stageEnabled && isSillyDroid);
-    doc.body.classList.toggle('st-sillydroid-bubble', stageEnabled && Boolean(sd?.floatingLogBubbleEnabled));
-    doc.body.classList.toggle('st-hide-hud-pill', !showHudPill);
+    flags.toggle('st-stage-mode', stageEnabled);
+    flags.toggle('st-oce-native-ui', stageEnabled && layoutMode === 'native');
+    flags.toggle('st-theme-compat', stageEnabled && (layoutMode === 'native' || themeCompat));
+    flags.toggle('st-keep-topbar', stageEnabled && (layoutMode === 'native' || keepNativeTopBar));
+    flags.toggle('st-allow-backdrop-blur', stageEnabled && perfConfig.backdropPolicy === 'keep');
+    flags.toggle('st-strip-backdrop-blur', stageEnabled && perfConfig.backdropPolicy === 'strip');
+    flags.toggle('st-reduce-motion', stageEnabled && Boolean(perfConfig.reduceMotion));
+    flags.toggle('st-sillydroid-host', stageEnabled && isSillyDroid);
+    flags.toggle('st-sillydroid-bubble', stageEnabled && Boolean(sd?.floatingLogBubbleEnabled));
+    flags.toggle('st-hide-hud-pill', !destroying && !showHudPill);
 
     if (stageEnabled) {
       doc.body.setAttribute('data-stage-layout', layoutMode);
@@ -298,7 +302,7 @@ export function createStageHost(options = {}) {
     } else {
       doc.body.removeAttribute('data-stage-layout');
       doc.body.removeAttribute('data-stage-tier');
-      doc.body.classList.remove('st-gal-backlog-open');
+      flags.remove('st-gal-backlog-open');
     }
   }
 
@@ -740,7 +744,7 @@ export function createStageHost(options = {}) {
 
     stageEnabled = false;
     initialized = false;
-    applyBodyAttributes();
+    applyBodyAttributes({ destroying: true });
     stageBus.clear();
 
     const win = bridge.getWindow();

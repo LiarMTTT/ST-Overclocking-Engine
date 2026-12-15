@@ -193,7 +193,15 @@ export function createTailWindow({
     if (!Object.isExtensible(user) || !limit?.configurable || !limit.writable ||
         (json && (!json.configurable || !('value' in json)))) return;
     let nativeLimit = user.chat_truncation;
-    const readBudget = () => tailSize;
+    // Some renderers enforce this limit by removing the first N rows on
+    // CHARACTER_MESSAGE_RENDERED. They must not trim the live reading window,
+    // pinned frames or a native editor. An empty chat still starts at tailSize.
+    const readBudget = () => {
+      if (!enabled || !viewportDelegate) return tailSize;
+      const chatEl = bridge.getChatElement();
+      if (!chatEl || chatEl.childElementCount <= tailSize) return tailSize;
+      return Math.max(tailSize, getDirectMesChildren(chatEl).length);
+    };
     const serialize = function () {
       const original = typeof json?.value === 'function' ? json.value.call(this) : this;
       return { ...original, chat_truncation: nativeLimit };
@@ -605,6 +613,9 @@ export function createTailWindow({
     const limit = Number(bridge.getPowerUser()?.chat_truncation);
     let start = limit > 0 ? Math.max(0, chat.length - Math.floor(limit)) : 0;
     const nodes = getDirectMesChildren(chatEl);
+    // ST owns the interval between clearChat and printMessages. Restoring
+    // an empty window here would copy old rows into the next conversation.
+    if (!nodes.length && viewportDelegate) return;
     const kept = new Map();
     for (const node of nodes) {
       const id = Number(node.getAttribute('mesid'));

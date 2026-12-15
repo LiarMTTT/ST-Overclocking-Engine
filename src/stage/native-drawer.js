@@ -39,7 +39,7 @@ export function createNativeDrawer({ bridge, stageBus = null }) {
     if (!doc?.body) return;
 
     const activeOpen = stageEnabled && isOpen;
-    doc.body.classList.toggle('st-native-drawer-open', activeOpen);
+    (doc.documentElement?.classList ?? doc.body.classList).toggle('st-native-drawer-open', activeOpen);
 
     const backdrop = ensureBackdrop();
     if (backdrop) {
