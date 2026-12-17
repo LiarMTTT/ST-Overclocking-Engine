@@ -865,7 +865,7 @@ export function createVirtualHistory({
 
         runGuarded(() => {
           for (const id of sortedDesired) {
-            if (existingById.has(id) || !Array.isArray(chat) || !chat[id]) continue;
+            if (existingById.has(id) || !Array.isArray(chat) || !chat[id] || tailWindow?.isPendingNative?.(chat[id])) continue;
 
             while (cursor < surviving.length && surviving[cursor][0] < id) cursor++;
             const nextHigher = surviving[cursor]?.[1] || fast;

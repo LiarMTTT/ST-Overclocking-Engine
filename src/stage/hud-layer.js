@@ -29,6 +29,9 @@ export function createHudLayer({
   onOpenPerfSettings,
   isKeepNativeTopBar,
   isHudPillVisible,
+  getPillPosition,
+  onMovePill,
+  onHidePill,
   onOpenDiagnostics,
   getTelemetrySnapshot,
 }) {
@@ -225,18 +228,118 @@ export function createHudLayer({
       syncUi();
     });
 
+    const grip = doc.createElement('button');
+    grip.type = 'button';
+    grip.className = 'st-hud-btn st-hud-grip';
+    grip.title = '拖动快捷开关，也可用方向键移动';
+    grip.setAttribute('aria-label', grip.title);
+    grip.innerHTML = '<i class="fa-solid fa-grip-vertical" aria-hidden="true"></i>';
+    const hide = doc.createElement('button');
+    hide.type = 'button';
+    hide.className = 'st-hud-btn st-hud-hide';
+    hide.title = '隐藏快捷开关，可在扩展设置中恢复';
+    hide.setAttribute('aria-label', hide.title);
+    hide.textContent = '×';
+    hide.addEventListener('click', () => onHidePill?.());
+    rootEl.appendChild(grip);
     rootEl.appendChild(telemetryBar);
     rootEl.appendChild(controlsBar);
     rootEl.appendChild(toggleModeBtnEl);
     rootEl.appendChild(quickGearBtnEl);
     rootEl.appendChild(collapseBtnEl);
+    rootEl.appendChild(hide);
 
     doc.body.appendChild(rootEl);
 
     bindHotkeysAndEvents();
+    bindPosition(grip);
     startTelemetryTicker();
     syncUi();
     return rootEl;
+  }
+
+  function bindPosition(grip) {
+    const win = bridge.getWindow();
+    const bar = rootEl;
+    let drag = null;
+    let point = getPillPosition?.();
+    let suppressClick = false;
+
+    function fit() {
+      if (!point || bar.hidden) return;
+      const rect = bar.getBoundingClientRect();
+      const vw = win.visualViewport?.width || win.innerWidth;
+      const vh = win.visualViewport?.height || win.innerHeight;
+      const left = (win.visualViewport?.offsetLeft || 0) + point.x * Math.max(0, vw - rect.width);
+      const top = (win.visualViewport?.offsetTop || 0) + point.y * Math.max(0, vh - rect.height);
+      bar.style.right = 'auto';
+      bar.style.left = 'clamp(calc(4px + env(safe-area-inset-left, 0px)), ' + left + 'px, calc(100vw - ' + (rect.width + 4) + 'px - env(safe-area-inset-right, 0px)))';
+      bar.style.top = 'clamp(calc(4px + env(safe-area-inset-top, 0px)), ' + top + 'px, calc(100dvh - ' + (rect.height + 4) + 'px - env(safe-area-inset-bottom, 0px)))';
+    }
+    function move(x, y) {
+      const rect = bar.getBoundingClientRect();
+      const view = win.visualViewport;
+      const ratio = (a, b) => Math.min(1, Math.max(0, a / Math.max(1, b)));
+      point = {
+        x: ratio(x - (view?.offsetLeft || 0), (view?.width || win.innerWidth) - rect.width),
+        y: ratio(y - (view?.offsetTop || 0), (view?.height || win.innerHeight) - rect.height),
+      };
+      fit();
+    }
+    bar.addEventListener('pointerdown', ev => {
+      if (ev.isPrimary === false || ev.button !== 0 || ev.target.closest('select,input,.st-hud-controls')) return;
+      suppressClick = false;
+      const rect = bar.getBoundingClientRect();
+      drag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, left: rect.left, top: rect.top, start: point };
+      // Keep an ordinary tap on its original button.
+      ev.target.closest('button')?.setPointerCapture?.(ev.pointerId);
+      if (!ev.target.closest('button')) bar.setPointerCapture?.(ev.pointerId);
+    });
+    bar.addEventListener('pointermove', ev => {
+      if (drag?.id !== ev.pointerId) return;
+      const dx = ev.clientX - drag.x;
+      const dy = ev.clientY - drag.y;
+      if (!suppressClick && Math.hypot(dx, dy) < 5) return;
+      suppressClick = true;
+      bar.classList.add('is-dragging');
+      move(drag.left + dx, drag.top + dy);
+    });
+    function finish(ev) {
+      if (drag?.id !== ev.pointerId) return;
+      if (suppressClick && ev.type === 'pointerup') onMovePill?.(point);
+      else if (suppressClick) {
+        point = drag.start;
+        if (point) fit();
+        else for (const k of ['top', 'right', 'left']) bar.style.removeProperty(k);
+      }
+      drag = null;
+      bar.classList.remove('is-dragging');
+    }
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) bar.addEventListener(type, finish);
+    bar.addEventListener('click', ev => {
+      if (!suppressClick || !ev.detail) return;
+      suppressClick = false;
+      ev.stopImmediatePropagation();
+      ev.preventDefault();
+    }, true);
+    grip.addEventListener('keydown', ev => {
+      const step = { ArrowLeft:[-12,0], ArrowRight:[12,0], ArrowUp:[0,-12], ArrowDown:[0,12] }[ev.key];
+      if (!step) return;
+      ev.preventDefault();
+      const rect = bar.getBoundingClientRect();
+      move(rect.left + step[0], rect.top + step[1]);
+      onMovePill?.(point);
+    });
+    const observer = win?.ResizeObserver && new win.ResizeObserver(fit);
+    observer?.observe(bar);
+    win?.addEventListener?.('resize', fit);
+    win?.visualViewport?.addEventListener('resize', fit);
+    busUnsubs.push(() => {
+      observer?.disconnect();
+      win?.removeEventListener?.('resize', fit);
+      win?.visualViewport?.removeEventListener('resize', fit);
+    });
+    fit();
   }
 
   function setGalBacklogOpen(next) {
@@ -300,7 +403,7 @@ export function createHudLayer({
   }
 
   function syncTelemetryOnly() {
-    if (!telemetryEls || typeof getTelemetrySnapshot !== 'function') return;
+    if (!telemetryEls || collapsed || rootEl?.hidden || !isStageEnabled() || typeof getTelemetrySnapshot !== 'function') return;
     const snap = getTelemetrySnapshot();
     const setIfChanged = (node, val) => { if (node && node.textContent !== val) node.textContent = val; };
     setIfChanged(telemetryEls.domMes, `${snap.domMesCount ?? 0}/${snap.virtualTotalCount ?? 0}`);
@@ -315,7 +418,7 @@ export function createHudLayer({
     const tailK = getTailSize?.() || 6;
     const ambient = Boolean(isAmbientAnimated?.());
     const pillVisible = typeof isHudPillVisible === 'function' ? Boolean(isHudPillVisible()) : true;
-    const snap = typeof getTelemetrySnapshot === 'function' ? getTelemetrySnapshot() : {};
+    const snap = pillVisible && !collapsed && typeof getTelemetrySnapshot === 'function' ? getTelemetrySnapshot() : {};
 
     rootEl.hidden = !pillVisible;
     rootEl.classList.toggle('is-stage-off', !active);

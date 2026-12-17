@@ -43,6 +43,8 @@ export function createCanvasStage({
   let dprCap = Math.min(2.0, Math.max(1.0, Number(initialDprCap) || 2.0));
   let lastFrameDrawTs = 0;
   let rafId = null;
+  let coverObserver = null;
+  let covered = false;
   let dirty = true;
 
   let logicalWidth = 1280;
@@ -122,7 +124,7 @@ export function createCanvasStage({
   }
 
   function renderFrame(timestamp = Date.now()) {
-    if (!enabled || !canvasEnabled) return;
+    if (!enabled || !canvasEnabled || covered) return;
     if (!canvasEl) ensureCanvas();
     dirty = false;
     lastFrameDrawTs = timestamp;
@@ -232,8 +234,7 @@ export function createCanvasStage({
       || globalThis.requestAnimationFrame
       || ((cb) => setTimeout(() => cb(Date.now()), 16));
 
-    if (!enabled) return;
-    if (rafId !== null) return;
+    if (!enabled || !canvasEnabled || covered || rafId !== null) return;
 
     rafId = req(function tick(ts) {
       rafId = null;
@@ -453,7 +454,25 @@ export function createCanvasStage({
     return canvasEnabled;
   }
 
+  // An opaque fullscreen phone covers the stage. Story and side-by-side views still show it.
+  function syncCover() {
+    const doc = bridge.getDocument();
+    const hidden = Boolean(doc?.hidden || doc?.body?.classList?.contains('ph-fs-phone-cover'));
+    if (covered === hidden) return;
+    covered = hidden;
+    if (covered) stopLoop();
+    else markDirty();
+  }
+
   function enable() {
+    const doc = bridge.getDocument();
+    const Observer = bridge.getWindow()?.MutationObserver;
+    if (doc?.body && Observer && !coverObserver) {
+      coverObserver = new Observer(syncCover);
+      coverObserver.observe(doc.body, { attributes: true, attributeFilter: ['class'] });
+      doc.addEventListener?.('visibilitychange', syncCover);
+      syncCover();
+    }
     enabled = true;
     ensureCanvas();
     if (canvasEl) canvasEl.hidden = !canvasEnabled;
@@ -479,6 +498,10 @@ export function createCanvasStage({
 
   function disable() {
     enabled = false;
+    coverObserver?.disconnect();
+    coverObserver = null;
+    bridge.getDocument()?.removeEventListener?.('visibilitychange', syncCover);
+    covered = false;
     stopLoop();
     if (canvasEl) {
       canvasEl.hidden = true;
@@ -525,7 +548,7 @@ export function createCanvasStage({
     isCanvasEnabled: () => canvasEnabled,
     setMood,
     getMood: () => currentMood,
-    getFps: () => (ambientAnimated && canvasEnabled ? (measuredFps || fpsCap) : 0),
+    getFps: () => (enabled && !covered && ambientAnimated && canvasEnabled ? measuredFps : 0),
     getCanvas: () => ensureCanvas(),
   };
 }

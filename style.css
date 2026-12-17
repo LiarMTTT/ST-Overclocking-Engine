@@ -187,6 +187,10 @@ html.st-stage-mode #chat > .mes.st-mes-streaming-deferred .mes_text {
  * ============================================================================ */
 .st-stage-hud {
   position: fixed;
+  width: max-content;
+  max-width: calc(100vw - 10px);
+  touch-action: none;
+  user-select: none;
   top: calc(var(--topBarBlockSize, 46px) + 6px + env(safe-area-inset-top, 0px));
   right: calc(8px + env(safe-area-inset-right, 0px));
   z-index: 9500;
@@ -223,9 +227,11 @@ html.st-sillydroid-bubble .st-stage-hud {
   max-width: calc(100vw - 64px);
 }
 
+/* Keep the saved position, but release both the screen and pointer targets to UniPhone. */
+body:has(#is-phone-root:not([data-ph-closed])) .st-stage-hud,
 body.ph-fs-story-stage .st-stage-hud {
-  right: auto;
-  left: 10px;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .st-stage-hud.is-stage-off .st-hud-telemetry,
@@ -288,6 +294,11 @@ body.ph-fs-story-stage .st-stage-hud {
 .st-hud-btn.is-active { color: #7fe6cc; background: #193630; }
 .st-hud-btn-primary { font-weight: 650; letter-spacing: .02em; }
 .st-hud-btn-icon { width: 32px; padding: 4px; }
+.st-stage-hud .st-hud-grip, .st-stage-hud .st-hud-hide { padding: 0 6px; min-width: 24px; background: transparent; }
+.st-stage-hud .st-hud-grip { cursor: grab; }
+.st-stage-hud.is-dragging, .st-stage-hud.is-dragging * { cursor: grabbing; }
+.st-stage-hud .st-hud-hide { font-size: 18px; line-height: 1; }
+.st-stage-hud .st-hud-hide:hover { background: #5b3241; }
 .st-hud-btn-perf { color: #ccb9ff; }
 @media (pointer: coarse) {
   .st-hud-btn, .st-hud-select { min-height: 42px; }

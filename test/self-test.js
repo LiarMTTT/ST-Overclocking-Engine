@@ -1198,6 +1198,37 @@ async function runAllTests() {
     assert.equal(hScroll.chatEl.children.filter(n => n.classList.contains('mes')).length, 37);
   }
 
+  // Native ST pushes the row and awaits SENT/RECEIVED before painting it.
+  // A scroll or hydration in that gap must not race addOneMessage.
+  for (const layout of ['native', 'standard', 'theater', 'gal']) {
+    const h = createMockStHarness(20);
+    const host = createStageHost({ injectedDeps: h.deps, initialLayout: layout, initialTailSize: 5, enableTelemetry: false });
+    await host.init();
+    const ev = host.bridge.getEventTypes();
+    for (const user of [true, true, false]) {
+      const id = h.chat.length;
+      const row = { name: user ? 'Player' : 'NPC', is_user: user, mes: 'same text' };
+      const count = () => h.chatEl.children.filter(n => n.classList.contains('mes') && Number(n.getAttribute('mesid')) === id).length;
+      h.chat.push(row);
+      await h.eventSource.emit(user ? ev.MESSAGE_SENT : ev.MESSAGE_RECEIVED, id);
+      h.chatEl.dispatchEvent({ type: 'scroll' });
+      h.flushRaf();
+      assert.equal(count(), 0, layout + ': leave new floor to native renderer');
+      assert.equal(host.tailWindow.hydrateFloor(id), null);
+      host.bridge.addOneMessage(row, { forceId: id });
+      await h.eventSource.emit(user ? ev.USER_MESSAGE_RENDERED : ev.CHARACTER_MESSAGE_RENDERED, id);
+      h.flushRaf();
+      assert.equal(count(), 1, layout + ': exactly one DOM row');
+      assert.equal(h.chat.length, id + 1);
+    }
+    const id = h.chat.length;
+    h.chat.push({ is_user: true, mes: 'switch-off before render' });
+    await h.eventSource.emit(ev.MESSAGE_SENT, id);
+    host.disableStageMode({ reprintNativeChat: true });
+    assert.equal(h.chatEl.querySelector('.mes[mesid="' + id + '"]'), null);
+    host.destroy();
+  }
+
   // clearChat removes the viewport before ST has finished loading its data.
   {
     const h = createMockStHarness(60);

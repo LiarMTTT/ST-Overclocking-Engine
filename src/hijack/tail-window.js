@@ -182,6 +182,9 @@ export function createTailWindow({
   const eventUnsubs = [];
   let boundEventSource = null;
   let viewportDelegate = null;
+  // ST owns each fresh row until its *_MESSAGE_RENDERED event. Track objects
+  // so two identical texts and shifted indices never suppress each other.
+  let pendingNative = new WeakSet();
 
   function applyNonDestructiveTruncationOverride() {
     const user = bridge.getPowerUser();
@@ -391,6 +394,7 @@ export function createTailWindow({
       return null;
     }
 
+    if (pendingNative.has(chat[id])) return null;
     pinnedMesIds.add(id);
     pinnedMessages.set(id, chat[id]);
 
@@ -510,7 +514,7 @@ export function createTailWindow({
           getDirectMesChildren(chatEl).map((el) => Number(el.getAttribute('mesid'))),
         );
         for (let id = nextCutoff; id < prevCutoff; id += 1) {
-          if (chat[id] && !existingIds.has(id)) {
+          if (chat[id] && !existingIds.has(id) && !pendingNative.has(chat[id])) {
             const nextSib = getDirectMesChildren(chatEl).find(
               (el) => Number(el.getAttribute('mesid')) > id,
             ) || null;
@@ -536,6 +540,7 @@ export function createTailWindow({
 
     const onChatChanged = () => {
       if (isInternalMounting) return;
+      pendingNative = new WeakSet();
       pinnedMesIds.clear();
       pinnedMessages.clear();
       if (enabled) {
@@ -550,9 +555,19 @@ export function createTailWindow({
       }
     };
 
+    const beforeNativeRender = id => {
+      const message = bridge.getChat()?.[id];
+      if (enabled && message && typeof message === 'object') pendingNative.add(message);
+    };
+    const afterNativeRender = id => {
+      pendingNative.delete(bridge.getChat()?.[id]);
+      onMessageLifecycle();
+    };
     const subscribe = (eventName, handler) => {
       if (!eventName || typeof evSource.on !== 'function') return;
-      evSource.on(eventName, handler);
+      // ST awaits listeners in order. Mark before a slower handler can yield to RAF.
+      if (handler === beforeNativeRender && typeof evSource.makeFirst === 'function') evSource.makeFirst(eventName, handler);
+      else evSource.on(eventName, handler);
       eventUnsubs.push(() => {
         if (typeof evSource.removeListener === 'function') {
           evSource.removeListener(eventName, handler);
@@ -563,10 +578,10 @@ export function createTailWindow({
     };
 
     subscribe(evTypes.CHAT_CHANGED, onChatChanged);
-    subscribe(evTypes.MESSAGE_SENT, onMessageLifecycle);
-    subscribe(evTypes.MESSAGE_RECEIVED, onMessageLifecycle);
-    subscribe(evTypes.CHARACTER_MESSAGE_RENDERED, onMessageLifecycle);
-    subscribe(evTypes.USER_MESSAGE_RENDERED, onMessageLifecycle);
+    subscribe(evTypes.MESSAGE_SENT, beforeNativeRender);
+    subscribe(evTypes.MESSAGE_RECEIVED, beforeNativeRender);
+    subscribe(evTypes.CHARACTER_MESSAGE_RENDERED, afterNativeRender);
+    subscribe(evTypes.USER_MESSAGE_RENDERED, afterNativeRender);
     subscribe(evTypes.MESSAGE_DELETED, onMessageLifecycle);
     subscribe(evTypes.MORE_MESSAGES_LOADED, onMessageLifecycle);
   }
@@ -651,6 +666,7 @@ export function createTailWindow({
     // Descend so the insertion point is always known, even across a large gap.
     for (let id = chat.length - 1; id >= start; id--) {
       let node = kept.get(id);
+      if (!node && pendingNative.has(chat[id])) continue;
       if (!node) {
         const mounted = withSortedFirstInsertion(chatEl, id, next, () =>
           bridge.addOneMessage(chat[id], { type: 'normal', forceId: id, scroll: false, showSwipes: false }));
@@ -679,6 +695,7 @@ export function createTailWindow({
     pinnedMesIds.clear();
     pinnedMessages.clear();
     if (wasEnabled && reprintNativeChat) restoreNativeWindow();
+    pendingNative = new WeakSet();
   }
 
   function uninstall() {
@@ -699,6 +716,7 @@ export function createTailWindow({
     setTailSize,
     getTailSize: () => tailSize,
     getCutoffIndex: () => cutoffIndex,
+    isPendingNative: message => pendingNative.has(message),
     getPinnedMesIds: () => new Set(pinnedMesIds),
     remapPinned(positions) {
       const messages = [...pinnedMessages.values()];

@@ -59,7 +59,7 @@ import {
 
 export const EXTENSION_NAME = 'st-overclocking-engine';
 export const LEGACY_EXTENSION_NAME = 'st-stage-host';
-export const EXTENSION_VERSION = '0.7.0';
+export const EXTENSION_VERSION = '0.7.1';
 
 const VALID_LAYOUTS = new Set(LAYOUT_MODES.map((m) => m.id));
 
@@ -90,6 +90,7 @@ export function createStageHost(options = {}) {
   let showHudPill = options.initialShowHudPill !== undefined
     ? Boolean(options.initialShowHudPill)
     : true;
+  let pillPosition = null;
   let chipSelectionId = options.initialChipModel || 'auto';
 
   const hasExplicitInitialTail = options.initialTailSize !== undefined;
@@ -172,6 +173,7 @@ export function createStageHost(options = {}) {
       const target = getLocalPerfStorage();
       target?.storage.setItem(target.key, JSON.stringify({
         schema: 1,
+        pillPosition,
         chipSelectionId,
         perfTier,
         perfConfig,
@@ -504,6 +506,9 @@ export function createStageHost(options = {}) {
     onOpenPerfSettings: () => settingsPanel.toggleModal(),
     isKeepNativeTopBar: () => keepNativeTopBar,
     isHudPillVisible: () => showHudPill,
+    getPillPosition: () => pillPosition,
+    onMovePill(point) { pillPosition = point; persistLocalPerfSettings(); },
+    onHidePill: () => setHudPillVisible(false),
     onOpenDiagnostics: () => settingsPanel.openModal('tw'),
     getTelemetrySnapshot: getTelemetry,
   });
@@ -676,6 +681,8 @@ export function createStageHost(options = {}) {
 
     const deviceSaved = readLocalPerfSettings();
     if (deviceSaved) {
+      const pos = deviceSaved.pillPosition;
+      if (Number.isFinite(pos?.x) && Number.isFinite(pos?.y)) pillPosition = pos;
       const resolved = resolveChipSelection(deviceSaved.chipSelectionId, hardwareProfile);
       chipSelectionId = resolved.chipSelectionId;
       autoHardwareTier = deviceSaved.autoHardwareTier === true && chipSelectionId === 'auto';
